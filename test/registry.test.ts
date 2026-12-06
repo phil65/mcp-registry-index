@@ -767,7 +767,10 @@ describe("buildIndex crawler, retry, pagination & incremental OpenAI vectors", (
 
       const html = await readFile(path.join(outDir, "index.html"), "utf8");
       expect(html).toContain("mcp-registry-index");
-      expect(html).toContain("vectors-openai-256.i8.bin");
+      expect(html).toContain("./browser.json");
+      expect(html).toContain("./top.json");
+      const topJson = JSON.parse(await readFile(path.join(outDir, "top.json"), "utf8")) as { n: string }[];
+      expect(topJson.length).toBe(2);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

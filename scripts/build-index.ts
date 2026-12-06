@@ -4,8 +4,11 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   DEFAULT_BULK_PUBLISHER_LIMIT,
+  getConnectableRemotes,
+  getServerIcon,
   normalizeVector,
   quantizeNormalizedInt8,
+  remoteRequiredHeaders,
   toIndexedEntry,
   withoutBulkPublishers,
   type FetchLike,
@@ -375,64 +378,731 @@ function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-/** Render a minimal static status & documentation page for GitHub Pages (`site/index.html`). */
-export function renderStatusHtml(meta: IndexMeta): string {
-  const vectorRows = Object.entries(meta.vectors)
-    .map(
-      ([name, info]) =>
-        `<tr><td><code>${name}</code></td><td><a href="./${info.file}">${info.file}</a></td><td>${info.modelId}</td><td>${info.dimensions}d int8</td><td>${(info.byteLength / 1024).toFixed(1)} KB</td></tr>`,
-    )
-    .join("\n          ");
+interface BrowserServerItem {
+  /** Full reverse-DNS name */
+  n: string;
+  /** Title (omitted if null) */
+  t?: string;
+  /** Truncated description */
+  d: string;
+  /** Short name after slash */
+  s: string;
+  /** Publisher segment */
+  p: string;
+  /** Quality score */
+  q: number;
+  /** ISO updatedAt date (YYYY-MM-DD) */
+  u: string;
+  /** Remote transport types */
+  rt?: string[];
+  /** Package registry types */
+  pt?: string[];
+  /** Connectable remotes */
+  r?: { t: string; u: string; h?: string[] }[];
+  /** Stdio/installable packages */
+  k?: { t: string; id: string }[];
+  /** HTTPS icon URL */
+  i?: string;
+  /** Repository URL */
+  repo?: string;
+  /** Website URL */
+  web?: string;
+}
 
+function toBrowserItem(entry: IndexedServerEntry): BrowserServerItem {
+  const remotes = getConnectableRemotes(entry.server);
+  const pkgs = (entry.server.packages ?? [])
+    .filter((p) => typeof p.identifier === "string" && p.identifier.length > 0)
+    .slice(0, 3)
+    .map((p) => ({ t: p.registryType ?? "package", id: p.identifier! }));
+  const icon = getServerIcon(entry.server);
+  const item: BrowserServerItem = {
+    n: entry.name,
+    d: entry.description.slice(0, 280),
+    s: entry.shortName,
+    p: entry.publisher,
+    q: entry.quality,
+    u: entry.updatedAt.slice(0, 10),
+  };
+  if (entry.title) item.t = entry.title;
+  if (entry.remoteTypes.length > 0) item.rt = entry.remoteTypes;
+  if (entry.packageTypes.length > 0) item.pt = entry.packageTypes;
+  if (remotes.length > 0) {
+    item.r = remotes.slice(0, 2).map((rem) => {
+      const req = remoteRequiredHeaders(rem);
+      return { t: rem.type, u: rem.url, ...(req.length > 0 ? { h: req } : {}) };
+    });
+  }
+  if (pkgs.length > 0) item.k = pkgs;
+  if (icon) item.i = icon;
+  if (entry.server.repository?.url) item.repo = entry.server.repository.url;
+  if (entry.server.websiteUrl) item.web = entry.server.websiteUrl;
+  return item;
+}
+
+/** Render an interactive, zero-dependency static MCP Registry Browser for GitHub Pages (`site/index.html`). */
+export function renderStatusHtml(meta: IndexMeta): string {
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>mcp-registry-index — Daily MCP Registry Snapshot</title>
+  <title>MCP Registry Index — Fast Search &amp; Daily Mirror</title>
   <style>
-    :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
-    body { max-width: 780px; margin: 2.5rem auto; padding: 0 1.25rem; line-height: 1.55; }
+    :root {
+      --bg: #0b0e14;
+      --panel: #111620;
+      --card: #141a26;
+      --border: #222b3a;
+      --text: #e2e8f0;
+      --muted: #8b9bb4;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --purple: #a855f7;
+      --amber: #f59e0b;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --panel: #ffffff;
+        --card: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #2563eb;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
     code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    pre { padding: 0.9rem 1rem; border-radius: 8px; overflow-x: auto; background: rgba(127,127,127,0.12); }
-    table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
-    th, td { text-align: left; padding: 0.5rem 0.6rem; border-bottom: 1px solid rgba(127,127,127,0.25); }
-    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.75rem; margin: 1.25rem 0; }
-    .card { padding: 0.85rem 1rem; border-radius: 8px; border: 1px solid rgba(127,127,127,0.25); }
-    .card strong { display: block; font-size: 1.45rem; }
+    .wrap { max-width: 1120px; margin: 0 auto; padding: 20px 18px 48px; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .brand h1 { margin: 0; font-size: 20px; letter-spacing: -0.02em; }
+    .brand p { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
+    .header-links { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .btn {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font: 12.5px/1.2 inherit;
+      cursor: pointer;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.active { background: rgba(59, 130, 246, 0.16); border-color: var(--accent); color: var(--accent); font-weight: 500; }
+    .stats-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .pill {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 10px;
+    }
+    .pill strong { color: var(--text); font-weight: 600; }
+    .api-drawer {
+      display: none;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 16px;
+      font-size: 13px;
+    }
+    .api-drawer.open { display: block; }
+    .api-drawer table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 12.5px; }
+    .api-drawer th, .api-drawer td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+    .api-drawer pre {
+      background: rgba(127, 127, 127, 0.1);
+      padding: 10px 12px;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 12px;
+      margin: 8px 0 0;
+    }
+    .toolbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: var(--bg);
+      padding: 10px 0 12px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .search-row { display: flex; gap: 8px; align-items: center; }
+    .search-input {
+      flex: 1;
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font: 14px/1.3 inherit;
+    }
+    .search-input:focus { outline: 2px solid rgba(59, 130, 246, 0.35); border-color: var(--accent); }
+    .filters-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .filter-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .status-line { font-size: 12px; color: var(--muted); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      cursor: pointer;
+      transition: border-color 0.12s ease, transform 0.12s ease;
+    }
+    .card:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .card-head { display: flex; gap: 10px; align-items: center; min-width: 0; }
+    .icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      object-fit: contain;
+      background: rgba(127, 127, 127, 0.12);
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 14px;
+      color: #fff;
+    }
+    .card-titles { min-width: 0; flex: 1; }
+    .card-title {
+      font-weight: 600;
+      font-size: 14px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .card-id {
+      font: 11.5px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .card-desc {
+      font-size: 12.5px;
+      color: var(--muted);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      min-height: 2.6em;
+    }
+    .badges { display: flex; flex-wrap: wrap; gap: 5px; margin-top: auto; }
+    .tag {
+      font: 11px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .tag.remote { border-color: rgba(34, 197, 94, 0.4); color: var(--ok); }
+    .tag.pkg { border-color: rgba(168, 85, 247, 0.4); color: var(--purple); }
+    .tag.verified { border-color: rgba(59, 130, 246, 0.45); color: var(--accent); }
+    .pager { display: flex; justify-content: center; margin-top: 20px; }
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(6, 9, 14, 0.72);
+      backdrop-filter: blur(4px);
+      z-index: 50;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      max-width: 640px;
+      width: 100%;
+      max-height: 88vh;
+      overflow-y: auto;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .modal-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+    .modal pre {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-size: 12px;
+      margin: 4px 0 0;
+    }
+    .modal-section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
   </style>
 </head>
 <body>
-  <h1>mcp-registry-index</h1>
-  <p>Daily filtered snapshot &amp; precomputed int8 semantic vectors for the <a href="https://registry.modelcontextprotocol.io">official MCP Registry</a>.</p>
-  <div class="stats">
-    <div class="card"><span>Servers</span><strong>${meta.serverCount.toLocaleString("en-US")}</strong></div>
-    <div class="card"><span>Remote (HTTP/SSE)</span><strong>${meta.remoteCount.toLocaleString("en-US")}</strong></div>
-    <div class="card"><span>Packages (stdio)</span><strong>${meta.packageCount.toLocaleString("en-US")}</strong></div>
-    <div class="card"><span>Bulk Filtered</span><strong>${meta.bulkRemoved.toLocaleString("en-US")}</strong></div>
-  </div>
-  <p>Last built: <code>${meta.builtAt}</code></p>
-  <h2>Files</h2>
-  <ul>
-    <li><a href="./meta.json"><code>meta.json</code></a> — Manifest &amp; vector metadata</li>
-    <li><a href="./${meta.serversFile}"><code>${meta.serversFile}</code></a> — Filtered server entries (remote + packages)</li>
-  </ul>
-  ${
-    vectorRows
-      ? `<table>
-    <thead><tr><th>Key</th><th>File</th><th>Model</th><th>Format</th><th>Size</th></tr></thead>
-    <tbody>
-          ${vectorRows}
-    </tbody>
-  </table>`
-      : "<p><em>No vector files published in this snapshot.</em></p>"
-  }
-  <h2>Quickstart (TypeScript)</h2>
-  <pre><code>import { createRegistryIndex } from "mcp-registry-index";
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1>MCP Registry Index</h1>
+        <p>Instant search over the daily-curated <a href="https://registry.modelcontextprotocol.io" target="_blank" rel="noreferrer">official MCP Registry</a> mirror (spam-filtered &amp; quality-ranked).</p>
+      </div>
+      <div class="header-links">
+        <button id="apiToggleBtn" class="btn" type="button">Files &amp; SDK</button>
+        <a class="btn" href="https://github.com/phil65/mcp-registry-index" target="_blank" rel="noreferrer">GitHub ↗</a>
+      </div>
+    </header>
+
+    <div class="stats-bar">
+      <span class="pill"><strong id="statTotal">${meta.serverCount.toLocaleString("en-US")}</strong> servers</span>
+      <span class="pill"><strong id="statRemote">${meta.remoteCount.toLocaleString("en-US")}</strong> remote HTTP/SSE</span>
+      <span class="pill"><strong id="statPkg">${meta.packageCount.toLocaleString("en-US")}</strong> stdio packages</span>
+      <span class="pill"><strong id="statBulk">${meta.bulkRemoved.toLocaleString("en-US")}</strong> bulk spam removed</span>
+      <span class="pill">Updated <strong id="statUpdated">${meta.builtAt.slice(0, 10)}</strong></span>
+    </div>
+
+    <section id="apiDrawer" class="api-drawer">
+      <div><strong>Static CDN Artifacts</strong> (updated daily via GitHub Actions):</div>
+      <div id="filesTableWrap">Loading <code>meta.json</code>…</div>
+      <pre><code>import { createRegistryIndex } from "mcp-registry-index";
 
 const registry = createRegistryIndex();
-const { servers } = await registry.search("notion", { remoteOnly: true });</code></pre>
-  <p>Source &amp; docs: <a href="https://github.com/phil65/mcp-registry-index">github.com/phil65/mcp-registry-index</a></p>
+const { servers } = await registry.search("linear issues", { remoteOnly: true });</code></pre>
+    </section>
+
+    <div class="toolbar">
+      <div class="search-row">
+        <input id="searchInput" class="search-input" type="search" placeholder="Search MCP servers by name, publisher, or capability… (press /)" autocomplete="off" />
+      </div>
+      <div class="filters-row">
+        <div class="filter-group">
+          <button class="btn active" data-filter="all" type="button">All</button>
+          <button class="btn" data-filter="remote" type="button">Remote HTTP/SSE</button>
+          <button class="btn" data-filter="stdio" type="button">Stdio Packages</button>
+          <button class="btn" data-filter="verified" type="button">Verified Domain</button>
+          <select id="sortSelect" class="btn" aria-label="Sort order">
+            <option value="quality">Sort: Best / Quality</option>
+            <option value="updated">Sort: Recently Updated</option>
+          </select>
+        </div>
+        <div id="statusLine" class="status-line">Loading top servers…</div>
+      </div>
+    </div>
+
+    <div id="grid" class="grid"></div>
+    <div class="pager">
+      <button id="loadMoreBtn" class="btn" type="button" style="display:none">Load more</button>
+    </div>
+  </div>
+
+  <div id="modalBackdrop" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div id="modalContent" class="modal"></div>
+  </div>
+
+  <script type="module">
+    const searchInput = document.getElementById("searchInput");
+    const sortSelect = document.getElementById("sortSelect");
+    const statusLine = document.getElementById("statusLine");
+    const grid = document.getElementById("grid");
+    const loadMoreBtn = document.getElementById("loadMoreBtn");
+    const apiToggleBtn = document.getElementById("apiToggleBtn");
+    const apiDrawer = document.getElementById("apiDrawer");
+    const filesTableWrap = document.getElementById("filesTableWrap");
+    const modalBackdrop = document.getElementById("modalBackdrop");
+    const modalContent = document.getElementById("modalContent");
+
+    const PAGE_SIZE = 60;
+    let items = [];
+    let fullLoaded = false;
+    let activeFilter = "all";
+    let filtered = [];
+    let shown = 0;
+
+    function colorFor(str) {
+      let h = 0;
+      for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
+      return "hsl(" + (Math.abs(h) % 360) + " 58% 42%)";
+    }
+
+    function tokenize(q) {
+      return q.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 2)
+        .map((w) => (w.length > 4 && w.endsWith("s") ? w.slice(0, -1) : w));
+    }
+
+    function prep(raw) {
+      return raw.map((it) => ({
+        ...it,
+        _s: it.s.toLowerCase(),
+        _t: (it.t || "").toLowerCase(),
+        _d: (it.d || "").toLowerCase(),
+        _p: (it.p || "").toLowerCase(),
+      }));
+    }
+
+    function runFilter() {
+      const q = searchInput.value.trim().toLowerCase();
+      const words = q ? tokenize(q) : [];
+      const sortBy = sortSelect.value;
+
+      const matches = [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (activeFilter === "remote" && !(it.rt && it.rt.length)) continue;
+        if (activeFilter === "stdio" && !(it.pt && it.pt.length)) continue;
+        if (activeFilter === "verified" && it.q < 2.5) continue;
+
+        if (!q) {
+          matches.push({ it, score: it.q });
+          continue;
+        }
+        let score = 0;
+        if (it._p === q) score += 8;
+        if (it._s === q || it._t === q) score += 6;
+        else if (it._s.startsWith(q) || it._t.startsWith(q)) score += 3;
+
+        for (let w = 0; w < words.length; w++) {
+          const word = words[w];
+          if (it._s.includes(word) || it._t.includes(word) || it._p.includes(word)) score += 2;
+          else if (it._d.includes(word)) score += 0.6;
+        }
+        if (score > 0) {
+          matches.push({ it, score: score + it.q * 0.15 });
+        }
+      }
+
+      if (q) {
+        matches.sort((a, b) => b.score - a.score || b.it.q - a.it.q);
+      } else if (sortBy === "updated") {
+        matches.sort((a, b) => (b.it.u > a.it.u ? 1 : b.it.u < a.it.u ? -1 : b.it.q - a.it.q));
+      } else {
+        matches.sort((a, b) => b.it.q - a.it.q || (b.it.u > a.it.u ? 1 : -1));
+      }
+
+      filtered = matches.map((m) => m.it);
+      shown = 0;
+      grid.innerHTML = "";
+      renderMore();
+      const scopeLabel = fullLoaded ? "all " + items.length.toLocaleString() : "top " + items.length.toLocaleString() + " (loading full index…)";
+      statusLine.textContent = filtered.length.toLocaleString() + " matches across " + scopeLabel;
+    }
+
+    function makeIcon(it) {
+      if (it.i) {
+        const img = document.createElement("img");
+        img.className = "icon";
+        img.src = it.i;
+        img.alt = "";
+        img.loading = "lazy";
+        img.onerror = () => {
+          const fb = makeMonogram(it);
+          img.replaceWith(fb);
+        };
+        return img;
+      }
+      return makeMonogram(it);
+    }
+
+    function makeMonogram(it) {
+      const div = document.createElement("div");
+      div.className = "icon";
+      div.style.background = colorFor(it.n);
+      div.textContent = (it.t || it.s || it.n).slice(0, 2).toUpperCase();
+      return div;
+    }
+
+    function renderMore() {
+      const slice = filtered.slice(shown, shown + PAGE_SIZE);
+      const frag = document.createDocumentFragment();
+      for (const it of slice) {
+        const card = document.createElement("article");
+        card.className = "card";
+        card.tabIndex = 0;
+        card.addEventListener("click", () => openModal(it));
+        card.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            openModal(it);
+          }
+        });
+
+        const head = document.createElement("div");
+        head.className = "card-head";
+        const titles = document.createElement("div");
+        titles.className = "card-titles";
+        const title = document.createElement("div");
+        title.className = "card-title";
+        title.textContent = it.t || it.s || it.n;
+        const idEl = document.createElement("div");
+        idEl.className = "card-id";
+        idEl.textContent = it.n;
+        titles.append(title, idEl);
+        head.append(makeIcon(it), titles);
+
+        const desc = document.createElement("div");
+        desc.className = "card-desc";
+        desc.textContent = it.d || "No description provided.";
+
+        const badges = document.createElement("div");
+        badges.className = "badges";
+        if (it.q >= 2.5) {
+          const b = document.createElement("span");
+          b.className = "tag verified";
+          b.textContent = "verified";
+          badges.appendChild(b);
+        }
+        for (const rt of it.rt || []) {
+          const b = document.createElement("span");
+          b.className = "tag remote";
+          b.textContent = rt;
+          badges.appendChild(b);
+        }
+        for (const pt of it.pt || []) {
+          const b = document.createElement("span");
+          b.className = "tag pkg";
+          b.textContent = pt;
+          badges.appendChild(b);
+        }
+
+        card.append(head, desc, badges);
+        frag.appendChild(card);
+      }
+      grid.appendChild(frag);
+      shown += slice.length;
+      loadMoreBtn.style.display = shown < filtered.length ? "inline-block" : "none";
+      if (shown < filtered.length) {
+        loadMoreBtn.textContent = "Load more (" + (filtered.length - shown).toLocaleString() + " remaining)";
+      }
+    }
+
+    function buildConfigSnippet(it) {
+      const key = it.s || it.p || "mcp-server";
+      if (it.r && it.r.length > 0) {
+        const rem = it.r[0];
+        const cfg = { type: rem.t, url: rem.u };
+        if (rem.h && rem.h.length > 0) {
+          cfg.headers = Object.fromEntries(rem.h.map((h) => [h, "<YOUR_" + h.toUpperCase().replace(/[^A-Z0-9]+/g, "_") + ">"]));
+        }
+        return JSON.stringify({ mcpServers: { [key]: cfg } }, null, 2);
+      }
+      if (it.k && it.k.length > 0) {
+        const p = it.k[0];
+        const cmd = p.t === "pypi" ? { command: "uvx", args: [p.id] } : p.t === "npm" ? { command: "npx", args: ["-y", p.id] } : { command: p.t, args: [p.id] };
+        return JSON.stringify({ mcpServers: { [key]: cmd } }, null, 2);
+      }
+      return JSON.stringify({ name: it.n }, null, 2);
+    }
+
+    function openModal(it) {
+      modalContent.innerHTML = "";
+      const top = document.createElement("div");
+      top.className = "modal-top";
+      const head = document.createElement("div");
+      head.className = "card-head";
+      const titles = document.createElement("div");
+      const h2 = document.createElement("div");
+      h2.style.cssText = "font-size:17px;font-weight:600";
+      h2.textContent = it.t || it.s || it.n;
+      const sub = document.createElement("div");
+      sub.className = "card-id";
+      sub.textContent = it.n + " · quality " + it.q + " · updated " + it.u;
+      titles.append(h2, sub);
+      head.append(makeIcon(it), titles);
+      const closeBtn = document.createElement("button");
+      closeBtn.className = "btn";
+      closeBtn.textContent = "✕";
+      closeBtn.addEventListener("click", () => modalBackdrop.classList.remove("open"));
+      top.append(head, closeBtn);
+
+      const desc = document.createElement("div");
+      desc.textContent = it.d || "No description provided.";
+
+      const links = document.createElement("div");
+      links.className = "filter-group";
+      if (it.web) {
+        const a = document.createElement("a");
+        a.className = "btn";
+        a.href = it.web;
+        a.target = "_blank";
+        a.rel = "noreferrer";
+        a.textContent = "Website ↗";
+        links.appendChild(a);
+      }
+      if (it.repo) {
+        const a = document.createElement("a");
+        a.className = "btn";
+        a.href = it.repo;
+        a.target = "_blank";
+        a.rel = "noreferrer";
+        a.textContent = "Repository ↗";
+        links.appendChild(a);
+      }
+
+      const cfgTitle = document.createElement("div");
+      cfgTitle.className = "modal-section-title";
+      const cfgLabel = document.createElement("span");
+      cfgLabel.textContent = "MCP Client Config Snippet";
+      const copyBtn = document.createElement("button");
+      copyBtn.className = "btn";
+      copyBtn.textContent = "Copy JSON";
+      const snippet = buildConfigSnippet(it);
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard?.writeText(snippet);
+          copyBtn.textContent = "Copied!";
+          setTimeout(() => (copyBtn.textContent = "Copy JSON"), 1200);
+        } catch {}
+      });
+      cfgTitle.append(cfgLabel, copyBtn);
+
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = snippet;
+      pre.appendChild(code);
+
+      modalContent.append(top, desc);
+      if (links.childNodes.length > 0) modalContent.append(links);
+      modalContent.append(cfgTitle, pre);
+      modalBackdrop.classList.add("open");
+    }
+
+    modalBackdrop.addEventListener("click", (e) => {
+      if (e.target === modalBackdrop) modalBackdrop.classList.remove("open");
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") modalBackdrop.classList.remove("open");
+      if (e.key === "/" && document.activeElement !== searchInput) {
+        e.preventDefault();
+        searchInput.focus();
+      }
+    });
+
+    apiToggleBtn.addEventListener("click", () => {
+      apiDrawer.classList.toggle("open");
+      apiToggleBtn.classList.toggle("active");
+    });
+
+    for (const btn of document.querySelectorAll("[data-filter]")) {
+      btn.addEventListener("click", () => {
+        for (const b of document.querySelectorAll("[data-filter]")) b.classList.remove("active");
+        btn.classList.add("active");
+        activeFilter = btn.dataset.filter;
+        runFilter();
+      });
+    }
+    searchInput.addEventListener("input", runFilter);
+    sortSelect.addEventListener("change", runFilter);
+    loadMoreBtn.addEventListener("click", renderMore);
+
+    // Load live meta.json for the Files & SDK drawer (includes potion-256 & openai-256)
+    fetch("./meta.json")
+      .then((r) => r.json())
+      .then((m) => {
+        document.getElementById("statTotal").textContent = (m.serverCount || 0).toLocaleString();
+        document.getElementById("statRemote").textContent = (m.remoteCount || 0).toLocaleString();
+        document.getElementById("statPkg").textContent = (m.packageCount || 0).toLocaleString();
+        document.getElementById("statBulk").textContent = (m.bulkRemoved || 0).toLocaleString();
+        document.getElementById("statUpdated").textContent = String(m.builtAt || "").slice(0, 10);
+
+        const tbl = document.createElement("table");
+        const thead = document.createElement("thead");
+        thead.innerHTML = "<tr><th>Artifact</th><th>Model / Contents</th><th>Size</th></tr>";
+        const tbody = document.createElement("tbody");
+        const rows = [
+          ["meta.json", "Manifest & vector checksums", "—"],
+          [m.serversFile || "servers.json", "Full MCP Registry entries (TS/Python SDK)", "—"],
+          ["browser.json", "Compact search index for web UI", "—"],
+        ];
+        for (const [key, info] of Object.entries(m.vectors || {})) {
+          rows.push([info.file, key + " (" + info.modelId + ", " + info.dimensions + "d " + info.dtype + ")", (info.byteLength / (1024 * 1024)).toFixed(2) + " MB"]);
+        }
+        for (const [file, desc, size] of rows) {
+          const tr = document.createElement("tr");
+          const td1 = document.createElement("td");
+          const a = document.createElement("a");
+          a.href = "./" + file;
+          a.textContent = file;
+          td1.appendChild(a);
+          const td2 = document.createElement("td");
+          td2.textContent = desc;
+          const td3 = document.createElement("td");
+          td3.textContent = size;
+          tr.append(td1, td2, td3);
+          tbody.appendChild(tr);
+        }
+        tbl.append(thead, tbody);
+        filesTableWrap.innerHTML = "";
+        filesTableWrap.appendChild(tbl);
+      })
+      .catch(() => {});
+
+    // Instant load: top.json first (~120 KB), then full browser.json in background
+    async function boot() {
+      try {
+        const topRes = await fetch("./top.json");
+        if (topRes.ok) {
+          items = prep(await topRes.json());
+          runFilter();
+        }
+      } catch {}
+      try {
+        const fullRes = await fetch("./browser.json");
+        if (fullRes.ok) {
+          items = prep(await fullRes.json());
+          fullLoaded = true;
+          runFilter();
+        }
+      } catch (err) {
+        statusLine.textContent = "Failed to load index: " + String(err);
+      }
+    }
+    boot();
+  </script>
 </body>
 </html>
 `;
@@ -576,10 +1246,25 @@ export async function buildIndex(
     vectors: vectorsMeta,
   };
 
+  const browserItems = crawl.entries.map(toBrowserItem);
+  const topItems = [...browserItems]
+    .sort((a, b) => b.q - a.q || (b.u > a.u ? 1 : -1))
+    .slice(0, 1000);
+
   await Promise.all([
     writeFile(
       path.join(options.outDir, "servers.json"),
       JSON.stringify(serversPayload),
+      "utf8",
+    ),
+    writeFile(
+      path.join(options.outDir, "browser.json"),
+      JSON.stringify(browserItems),
+      "utf8",
+    ),
+    writeFile(
+      path.join(options.outDir, "top.json"),
+      JSON.stringify(topItems),
       "utf8",
     ),
     writeFile(

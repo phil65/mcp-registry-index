@@ -1,0 +1,62 @@
+{
+  "name": "mcp-registry-index",
+  "version": "0.1.0",
+  "description": "Zero-dependency hybrid search client and daily GitHub Pages index for the official MCP Registry",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/phil65/mcp-registry-index.git"
+  },
+  "homepage": "https://phil65.github.io/mcp-registry-index",
+  "bugs": {
+    "url": "https://github.com/phil65/mcp-registry-index/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "test:node": "node --test test/node-smoke.mjs",
+    "test:pack": "node test/pack-smoke.mjs",
+    "test:all": "bun run build && bun run typecheck && bun test && bun run test:node && bun run test:pack",
+    "build:index": "bun run scripts/build-index.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "mcp-registry",
+    "search",
+    "hybrid-search",
+    "rrf",
+    "embeddings",
+    "ai",
+    "agents",
+    "zero-dependency"
+  ]
+}

@@ -1,0 +1,55 @@
+export {
+  createRegistryIndex,
+  DEFAULT_INDEX_BASE_URL,
+  DEFAULT_MAX_AGE_MS,
+} from "./client.js";
+export {
+  DEFAULT_BULK_PUBLISHER_LIMIT,
+  FREE_HOSTS,
+  getConnectableRemotes,
+  getPackageTypes,
+  getRemoteHeaderTemplate,
+  getServerDisplayName,
+  getServerIcon,
+  qualityOf,
+  remoteRequiredHeaders,
+  SUPPORTED_REMOTE_TYPES,
+  toIndexedEntry,
+  withoutBulkPublishers,
+} from "./quality.js";
+export {
+  NAMESPACE_WORD_MAX_SHARE,
+  QUALITY_WEIGHT,
+  RRF_K,
+  ServerSearchIndex,
+} from "./search.js";
+export type {
+  CacheAdapter,
+  FetchLike,
+  IndexedServerEntry,
+  IndexMeta,
+  RegistryHeader,
+  RegistryIcon,
+  RegistryIndexClient,
+  RegistryIndexOptions,
+  RegistryIndexStatus,
+  RegistryOfficialMeta,
+  RegistryPackage,
+  RegistryPackageTransport,
+  RegistryRemote,
+  RegistryRepository,
+  RegistryServer,
+  RegistryServerEntry,
+  SearchHit,
+  SearchOptions,
+  SearchResult,
+  ServersFile,
+  VectorModelInfo,
+  VectorModelName,
+} from "./types.js";
+export {
+  dequantizeInt8,
+  dotInt8WithFloat32,
+  normalizeVector,
+  quantizeNormalizedInt8,
+} from "./vectors.js";

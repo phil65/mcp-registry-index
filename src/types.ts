@@ -102,8 +102,8 @@ export interface IndexedServerEntry {
   quality: number;
   /** ISO-8601 timestamp from `updatedAt` or `publishedAt`. */
   updatedAt: string;
-  /** Canonical text used to compute semantic embeddings. */
-  embedText: string;
+  /** Canonical text used to compute semantic embeddings (optional on wire; derived via `getEmbedText`). */
+  embedText?: string;
   /** True when the server exposes at least one connectable remote (`streamable-http` or `sse`). */
   hasRemote: boolean;
   /** True when the server declares at least one installable package (stdio / local). */

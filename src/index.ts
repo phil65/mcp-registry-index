@@ -4,9 +4,11 @@ export {
   DEFAULT_MAX_AGE_MS,
 } from "./client.js";
 export {
+  DEFAULT_BULK_HOST_LIMIT,
   DEFAULT_BULK_PUBLISHER_LIMIT,
   FREE_HOSTS,
   getConnectableRemotes,
+  getEmbedText,
   getPackageTypes,
   getRemoteHeaderTemplate,
   getServerDisplayName,
@@ -16,6 +18,7 @@ export {
   SUPPORTED_REMOTE_TYPES,
   toIndexedEntry,
   withoutBulkPublishers,
+  withoutBulkRemoteHosts,
 } from "./quality.js";
 export {
   NAMESPACE_WORD_MAX_SHARE,

@@ -3,14 +3,17 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  DEFAULT_BULK_HOST_LIMIT,
   DEFAULT_BULK_PUBLISHER_LIMIT,
   getConnectableRemotes,
+  getEmbedText,
   getServerIcon,
   normalizeVector,
   quantizeNormalizedInt8,
   remoteRequiredHeaders,
   toIndexedEntry,
   withoutBulkPublishers,
+  withoutBulkRemoteHosts,
   type FetchLike,
   type IndexedServerEntry,
   type IndexMeta,
@@ -220,10 +223,11 @@ export async function crawlRegistry(options: {
   } while (cursor);
 
   const candidates = [...byName.values()];
-  const entries = withoutBulkPublishers(
+  const afterNs = withoutBulkPublishers(
     candidates,
     options.bulkLimit ?? DEFAULT_BULK_PUBLISHER_LIMIT,
   );
+  const entries = withoutBulkRemoteHosts(afterNs, DEFAULT_BULK_HOST_LIMIT);
   entries.sort(
     (a, b) =>
       b.quality - a.quality ||
@@ -307,7 +311,7 @@ export async function loadPreviousVectors(options: {
   for (let i = 0; i < serversJson.entries.length; i++) {
     const entry = serversJson.entries[i]!;
     reusable.set(
-      `${entry.name}\n${entry.embedText}`,
+      `${entry.name}\n${getEmbedText(entry)}`,
       matrix.slice(i * dims, (i + 1) * dims),
     );
   }
@@ -1177,7 +1181,7 @@ export async function buildIndex(
 
     for (let i = 0; i < crawl.entries.length; i++) {
       const entry = crawl.entries[i]!;
-      const prev = reusable.get(`${entry.name}\n${entry.embedText}`);
+      const prev = reusable.get(`${entry.name}\n${getEmbedText(entry)}`);
       if (prev) {
         matrix.set(prev, i * OPENAI_DIMENSIONS);
         openaiReused++;
@@ -1190,7 +1194,7 @@ export async function buildIndex(
     for (let start = 0; start < pending.length; start += batchSize) {
       const batch = pending.slice(start, start + batchSize);
       const texts = batch.map(
-        (idx) => crawl.entries[idx]!.embedText || crawl.entries[idx]!.name,
+        (idx) => getEmbedText(crawl.entries[idx]!) || crawl.entries[idx]!.name,
       );
       const quantized = await embedOpenAIBatch({
         texts,

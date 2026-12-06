@@ -27,7 +27,20 @@ def embed_site(site_dir: Path, model_id: str = MODEL_ID) -> None:
 
     servers_payload = json.loads(servers_path.read_text(encoding="utf-8"))
     entries = servers_payload.get("entries", [])
-    texts = [entry.get("embedText") or entry.get("name", "") for entry in entries]
+    texts = [
+        entry.get("embedText")
+        or ". ".join(
+            p
+            for p in (
+                entry.get("title"),
+                (entry.get("shortName") or "").replace("-", " ").replace("_", " ").replace(".", " "),
+                entry.get("description"),
+            )
+            if p
+        )[:2000]
+        or entry.get("name", "")
+        for entry in entries
+    ]
 
     model = StaticModel.from_pretrained(model_id)
     if texts:

@@ -14,6 +14,9 @@ export const SUPPORTED_REMOTE_TYPES: ReadonlySet<string> = new Set([
 /** Namespaces with more entries than this are bulk-generated spam/wrappers. */
 export const DEFAULT_BULK_PUBLISHER_LIMIT = 50;
 
+/** Remote hosts referenced by more entries than this are multi-tenant wrapper farms (e.g. Apify). */
+export const DEFAULT_BULK_HOST_LIMIT = 150;
+
 /** Free hosting tiers where anyone can deploy throwaway servers: weak quality signal. */
 export const FREE_HOSTS: readonly string[] = [
   "workers.dev",
@@ -137,6 +140,70 @@ export function qualityOf(server: RegistryServer, namespace: string): number {
   );
 }
 
+/** Canonical text embedded for semantic search (computed lazily when omitted from wire JSON). */
+export function getEmbedText(entry: {
+  title?: string | null;
+  shortName: string;
+  description: string;
+  embedText?: string;
+}): string {
+  if (entry.embedText) return entry.embedText;
+  return [entry.title, entry.shortName.replace(/[-_.]/g, " "), entry.description]
+    .filter(Boolean)
+    .join(". ")
+    .slice(0, 2000);
+}
+
+/** Strips redundant schema/metadata bloat from raw registry server records to keep `servers.json` compact. */
+function slimServer(raw: RegistryServer): RegistryServer {
+  const out: RegistryServer = { name: raw.name };
+  if (raw.title) out.title = raw.title;
+  if (raw.description) out.description = raw.description;
+  if (raw.version) out.version = raw.version;
+  if (raw.websiteUrl) out.websiteUrl = raw.websiteUrl;
+  if (Array.isArray(raw.icons) && raw.icons.length > 0) {
+    const httpsIcons = raw.icons
+      .filter((ic) => typeof ic?.src === "string" && ic.src.startsWith("https://"))
+      .slice(0, 2)
+      .map((ic) => ({ src: ic.src, ...(ic.mimeType ? { mimeType: ic.mimeType } : {}) }));
+    if (httpsIcons.length > 0) out.icons = httpsIcons;
+  }
+  if (raw.repository?.url) {
+    out.repository = {
+      url: raw.repository.url,
+      ...(raw.repository.source ? { source: raw.repository.source } : {}),
+    };
+  }
+  const remotes = getConnectableRemotes(raw);
+  if (remotes.length > 0) {
+    out.remotes = remotes.map((r) => ({
+      type: r.type,
+      url: r.url,
+      ...(Array.isArray(r.headers) && r.headers.length > 0
+        ? {
+            headers: r.headers.map((h) => ({
+              name: h.name,
+              ...(h.isRequired ? { isRequired: true } : {}),
+              ...(h.isSecret ? { isSecret: true } : {}),
+              ...(h.default !== undefined ? { default: h.default } : {}),
+              ...(h.value !== undefined ? { value: h.value } : {}),
+            })),
+          }
+        : {}),
+    }));
+  }
+  if (Array.isArray(raw.packages) && raw.packages.length > 0) {
+    out.packages = raw.packages.slice(0, 4).map((p) => ({
+      ...(p.registryType ? { registryType: p.registryType } : {}),
+      ...(p.identifier ? { identifier: p.identifier } : {}),
+      ...(p.version ? { version: p.version } : {}),
+      ...(p.runtimeHint ? { runtimeHint: p.runtimeHint } : {}),
+      ...(p.transport?.type ? { transport: { type: p.transport.type } } : {}),
+    }));
+  }
+  return out;
+}
+
 /**
  * Convert a raw official MCP Registry entry into an `IndexedServerEntry`, or
  * return `null` if it is inactive, non-latest, or exposes neither connectable
@@ -149,36 +216,29 @@ export function toIndexedEntry(
   if (meta?.status && meta.status !== "active") return null;
   if (meta?.isLatest === false) return null;
 
-  const server = entry.server;
-  if (!server || typeof server.name !== "string" || !server.name.trim()) {
+  const rawServer = entry.server;
+  if (!rawServer || typeof rawServer.name !== "string" || !rawServer.name.trim()) {
     return null;
   }
 
-  const connectableRemotes = getConnectableRemotes(server);
+  const connectableRemotes = getConnectableRemotes(rawServer);
   const remoteTypes = [
     ...new Set(connectableRemotes.map((r) => r.type.toLowerCase())),
   ];
   const hasRemote = remoteTypes.length > 0;
 
-  const packages = Array.isArray(server.packages) ? server.packages : [];
+  const packages = Array.isArray(rawServer.packages) ? rawServer.packages : [];
   const hasPackages = packages.length > 0;
-  const packageTypes = getPackageTypes(server);
+  const packageTypes = getPackageTypes(rawServer);
 
   if (!hasRemote && !hasPackages) return null;
 
-  const slash = server.name.indexOf("/");
-  const namespace = slash === -1 ? server.name : server.name.slice(0, slash);
-  const shortName = slash === -1 ? server.name : server.name.slice(slash + 1);
-  const description = typeof server.description === "string" ? server.description : "";
+  const slash = rawServer.name.indexOf("/");
+  const namespace = slash === -1 ? rawServer.name : rawServer.name.slice(0, slash);
+  const shortName = slash === -1 ? rawServer.name : rawServer.name.slice(slash + 1);
+  const description = typeof rawServer.description === "string" ? rawServer.description : "";
 
-  const embedText = [
-    server.title,
-    shortName.replace(/[-_.]/g, " "),
-    description,
-  ]
-    .filter(Boolean)
-    .join(". ")
-    .slice(0, 2000);
+  const server = slimServer(rawServer);
 
   return {
     name: server.name,
@@ -189,7 +249,6 @@ export function toIndexedEntry(
     namespace,
     quality: qualityOf(server, namespace),
     updatedAt: meta?.updatedAt ?? meta?.publishedAt ?? new Date(0).toISOString(),
-    embedText,
     hasRemote,
     hasPackages,
     remoteTypes,
@@ -213,4 +272,33 @@ export function withoutBulkPublishers<T extends { namespace: string }>(
   return entries.filter(
     (entry) => (perNamespace.get(entry.namespace) ?? 0) <= limit,
   );
+}
+
+/**
+ * Remove entries pointing to multi-tenant wrapper hosts referenced by more than `limit`
+ * distinct entries (e.g. auto-generated actor/API proxy farms across many `io.github.*` namespaces).
+ */
+export function withoutBulkRemoteHosts<T extends { server: RegistryServer }>(
+  entries: readonly T[],
+  limit = DEFAULT_BULK_HOST_LIMIT,
+): T[] {
+  const perHost = new Map<string, number>();
+  for (const entry of entries) {
+    const hosts = new Set(
+      getConnectableRemotes(entry.server)
+        .map((r) => hostOf(r.url))
+        .filter(Boolean),
+    );
+    for (const h of hosts) {
+      perHost.set(h, (perHost.get(h) ?? 0) + 1);
+    }
+  }
+  return entries.filter((entry) => {
+    const remotes = getConnectableRemotes(entry.server);
+    if (remotes.length === 0) return true;
+    return !remotes.every((r) => {
+      const h = hostOf(r.url);
+      return h !== "" && (perHost.get(h) ?? 0) > limit;
+    });
+  });
 }

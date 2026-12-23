@@ -32,9 +32,23 @@ jobs:
       - run: bun run test:node
       - run: bun run test:pack
 
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+      - run: uvx ruff check .
+      - run: uvx ruff format --check .
+      - run: |
+          uv venv --python 3.14
+          uv pip install ty numpy model2vec
+          uv run --no-project ty check python scripts
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: verify
+    needs: [verify, python]
     runs-on: ubuntu-latest
     permissions:
       contents: write

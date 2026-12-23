@@ -46,7 +46,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
     tmp.write_bytes(data)
-    os.replace(tmp, path)
+    tmp.replace(path)
 
 
 class RegistryIndex:
@@ -104,12 +104,12 @@ class RegistryIndex:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         self.entries = json.loads(servers_path.read_text(encoding="utf-8")).get("entries", [])
         self._vectors = None
-        if self.use_vectors and vec_path.exists():
-            if vinfo := meta.get("vectors", {}).get("potion-256"):
-                dims = int(vinfo["dimensions"])
-                raw = np.frombuffer(vec_path.read_bytes(), dtype=np.int8)
-                if raw.size == len(self.entries) * dims:
-                    self._vectors = raw.reshape(len(self.entries), dims)
+        vinfo = meta.get("vectors", {}).get("potion-256") if self.use_vectors else None
+        if vinfo and vec_path.exists():
+            dims = int(vinfo["dimensions"])
+            raw = np.frombuffer(vec_path.read_bytes(), dtype=np.int8)
+            if raw.size == len(self.entries) * dims:
+                self._vectors = raw.reshape(len(self.entries), dims)
         self._build_lookup()
 
     def _build_lookup(self) -> None:

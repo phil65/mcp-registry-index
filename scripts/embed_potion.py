@@ -12,8 +12,8 @@ import hashlib
 import json
 from pathlib import Path
 
-import numpy as np
 from model2vec import StaticModel
+import numpy as np
 
 MODEL_ID = "minishlab/potion-base-8M"
 VECTOR_KEY = "potion-256"
@@ -33,7 +33,10 @@ def embed_site(site_dir: Path, model_id: str = MODEL_ID) -> None:
             p
             for p in (
                 entry.get("title"),
-                (entry.get("shortName") or "").replace("-", " ").replace("_", " ").replace(".", " "),
+                (entry.get("shortName") or "")
+                .replace("-", " ")
+                .replace("_", " ")
+                .replace(".", " "),
                 entry.get("description"),
             )
             if p
@@ -46,7 +49,7 @@ def embed_site(site_dir: Path, model_id: str = MODEL_ID) -> None:
     if texts:
         raw = model.encode(texts).astype(np.float32)
         norms = np.linalg.norm(raw, axis=1, keepdims=True)
-        unit = raw / np.where(norms == 0.0, 1.0, norms)
+        unit = raw / np.where(norms > 0.0, norms, 1.0)
         quantized = np.rint(np.clip(unit, -1.0, 1.0) * 127.0).astype(np.int8)
         dims = int(quantized.shape[1])
     else:
@@ -67,10 +70,7 @@ def embed_site(site_dir: Path, model_id: str = MODEL_ID) -> None:
         "sha256": hashlib.sha256(data).hexdigest(),
     }
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    print(
-        f"Wrote {vector_path} ({len(entries)} vectors x {dims}d int8, "
-        f"{len(data) / 1024:.1f} KB)"
-    )
+    print(f"Wrote {vector_path} ({len(entries)} vectors x {dims}d int8, {len(data) / 1024:.1f} KB)")
 
 
 def main() -> None:

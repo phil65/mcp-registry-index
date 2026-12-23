@@ -1,0 +1,11 @@
+# The client is copied into other projects: keep it working on their minimum
+target-version = "py311"
+line-length = 100
+
+[lint]
+preview = true
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "EXE", "C4", "PTH", "RET"]
+ignore = ["line-too-long"]
+
+[lint.isort]
+force-sort-within-sections = true

@@ -6,9 +6,9 @@ on:
     tags: ["v*"]
   pull_request:
 
+# Read-only by default; only the publish job gets write scopes.
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   verify:

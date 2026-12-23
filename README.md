@@ -4,7 +4,7 @@ Zero-runtime-dependency TypeScript client, Python drop-in client, and daily GitH
 
 The official MCP Registry lists servers alphabetically and matches names by substring only (`"github"` matches every `io.github.<user>/*` server) and includes bulk-generated wrapper farms. **mcp-registry-index** crawls the registry daily, removes bulk publishers (>50 entries per namespace), scores metadata quality, precomputes compact `int8` semantic embeddings, and serves a static CDN snapshot with `ETag` conditional caching.
 
-- **Zero runtime dependencies** — root export works identically in browsers, Workers, Node.js (>=20), and Bun with zero `node:*` imports.
+- **Zero runtime dependencies** — root export works identically in browsers, Workers, Node.js (>=22), and Bun with zero `node:*` imports.
 - **Remote + stdio coverage** — indexes both remote HTTP/SSE servers (`streamable-http`, `sse`) and local package servers (`npm`, `pypi`, `oci`, `nuget`, `mcpb`, …) with clean filters (`remoteOnly`, `stdioOnly`, `transport`, `packageType`).
 - **Hybrid RRF search** — combines exact publisher/name/title boosts, statistical namespace-noise filtering (`io`, `github`, `com`), keyword search, optional `int8` cosine vector search (`RRF_K = 60`), and quality nudges.
 - **Fast ETag refreshes** — conditional `If-None-Match` checks return `304 Not Modified` instantaneously when unchanged, with graceful offline fallback to cached snapshots.
@@ -119,7 +119,8 @@ Published daily at `https://phil65.github.io/mcp-registry-index/`:
 
 ```bash
 bun install
-bun run test:all
+bun run fmt        # bun fmt
+bun run test:all   # format check, lint, build, type check, tests, Node and npm pack smoke tests
 ```
 
 To build a local snapshot in `site/`:

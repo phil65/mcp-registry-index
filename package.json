@@ -12,7 +12,7 @@
     "url": "https://github.com/phil65/mcp-registry-index/issues"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "type": "module",
   "sideEffects": false,
@@ -35,17 +35,20 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "bun check",
+    "lint": "bun lint --no-script --max-warnings=0 src test scripts",
+    "fmt": "bun fmt --no-script src test scripts",
+    "fmt:check": "bun fmt --no-script --check src test scripts",
     "test": "bun test",
     "test:node": "node --test test/node-smoke.mjs",
     "test:pack": "node test/pack-smoke.mjs",
-    "test:all": "bun run build && bun run typecheck && bun test && bun run test:node && bun run test:pack",
+    "test:all": "bun run fmt:check && bun run lint && bun run build && bun run typecheck && bun test && bun run test:node && bun run test:pack",
     "build:index": "bun run scripts/build-index.ts"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.5",
+    "@types/bun": "^1.5.0",
     "@types/node": "^26.6.12",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "keywords": [
     "mcp",

@@ -1,10 +1,5 @@
 import { getServerIcon } from "./quality.js";
-import type {
-  IndexedServerEntry,
-  SearchHit,
-  SearchOptions,
-  SearchResult,
-} from "./types.js";
+import type { IndexedServerEntry, SearchHit, SearchOptions, SearchResult } from "./types.js";
 import { dotInt8WithFloat32, normalizeVector } from "./vectors.js";
 
 /**
@@ -53,9 +48,7 @@ function splitWords(text: string): string[] {
 
 /** Tokenize a search query, stripping simple trailing plurals so "emails" finds "email". */
 function queryWords(query: string): string[] {
-  const raw = splitWords(query).map((w) =>
-    w.length > 4 && w.endsWith("s") ? w.slice(0, -1) : w,
-  );
+  const raw = splitWords(query).map((w) => (w.length > 4 && w.endsWith("s") ? w.slice(0, -1) : w));
   const filtered = raw.filter((w) => !QUERY_STOPWORDS.has(w));
   return filtered.length > 0 ? filtered : raw;
 }
@@ -82,28 +75,16 @@ export class ServerSearchIndex {
   private readonly _byName: Map<string, IndexedServerEntry>;
   private readonly _commonNamespaceWords: ReadonlySet<string>;
 
-  constructor(
-    entries: readonly IndexedServerEntry[],
-    vectors?: Int8Array | null,
-    dimensions?: number,
-  ) {
+  constructor(entries: readonly IndexedServerEntry[], vectors?: Int8Array | null, dimensions?: number) {
     this._entries = entries;
 
     if (vectors != null && entries.length > 0) {
-      const inferred =
-        dimensions ??
-        (vectors.length % entries.length === 0
-          ? vectors.length / entries.length
-          : 0);
+      const inferred = dimensions ?? (vectors.length % entries.length === 0 ? vectors.length / entries.length : 0);
       if (!Number.isInteger(inferred) || inferred <= 0) {
-        throw new Error(
-          `Invalid vector dimensions for ${entries.length} entries and ${vectors.length} int8 values`,
-        );
+        throw new Error(`Invalid vector dimensions for ${entries.length} entries and ${vectors.length} int8 values`);
       }
       if (vectors.length !== entries.length * inferred) {
-        throw new Error(
-          `Vector length mismatch: expected ${entries.length * inferred}, got ${vectors.length}`,
-        );
+        throw new Error(`Vector length mismatch: expected ${entries.length * inferred}, got ${vectors.length}`);
       }
       this._vectors = vectors;
       this._dimensions = inferred;
@@ -121,10 +102,7 @@ export class ServerSearchIndex {
         nsCounts.set(word, (nsCounts.get(word) ?? 0) + 1);
       }
     }
-    const commonThreshold = Math.max(
-      1,
-      NAMESPACE_WORD_MAX_SHARE * entries.length,
-    );
+    const commonThreshold = Math.max(1, NAMESPACE_WORD_MAX_SHARE * entries.length);
     const common = new Set<string>();
     for (const [word, count] of nsCounts) {
       if (count > commonThreshold) common.add(word);
@@ -204,9 +182,7 @@ export class ServerSearchIndex {
       if (options.stdioOnly && !entry.hasPackages) continue;
       if (transportFilter) {
         const matchesTransport =
-          transportFilter === "stdio"
-            ? entry.hasPackages
-            : entry.remoteTypes.includes(transportFilter);
+          transportFilter === "stdio" ? entry.hasPackages : entry.remoteTypes.includes(transportFilter);
         if (!matchesTransport) continue;
       }
       if (packageTypeFilter && !entry.packageTypes.includes(packageTypeFilter)) {
@@ -222,11 +198,7 @@ export class ServerSearchIndex {
       eligible.sort((a, b) => {
         const ea = this._entries[a]!;
         const eb = this._entries[b]!;
-        return (
-          eb.quality - ea.quality ||
-          eb.updatedAt.localeCompare(ea.updatedAt) ||
-          ea.name.localeCompare(eb.name)
-        );
+        return eb.quality - ea.quality || eb.updatedAt.localeCompare(ea.updatedAt) || ea.name.localeCompare(eb.name);
       });
       ranked = eligible.map((i) => ({ i, score: this._entries[i]!.quality }));
     } else {
@@ -245,11 +217,7 @@ export class ServerSearchIndex {
 
         let score = boost;
         for (const word of words) {
-          if (
-            t.shortName.includes(word) ||
-            t.title.includes(word) ||
-            t.nameWords.has(word)
-          ) {
+          if (t.shortName.includes(word) || t.title.includes(word) || t.nameWords.has(word)) {
             score += 1;
           } else if (t.description.includes(word)) {
             score += 0.3;
@@ -261,11 +229,7 @@ export class ServerSearchIndex {
         }
       }
 
-      keyword.sort(
-        (a, b) =>
-          b.score - a.score ||
-          this._entries[b.i]!.quality - this._entries[a.i]!.quality,
-      );
+      keyword.sort((a, b) => b.score - a.score || this._entries[b.i]!.quality - this._entries[a.i]!.quality);
 
       // Optional semantic vector ranking over quantized int8 embeddings.
       const semantic: number[] = [];
@@ -279,11 +243,7 @@ export class ServerSearchIndex {
         const scored: { i: number; sim: number }[] = [];
         for (let k = 0; k < eligible.length; k++) {
           const i = eligible[k]!;
-          const sim = dotInt8WithFloat32(
-            this._vectors,
-            i * this._dimensions,
-            unitQuery,
-          );
+          const sim = dotInt8WithFloat32(this._vectors, i * this._dimensions, unitQuery);
           if (sim > MIN_SEMANTIC_SIMILARITY) {
             scored.push({ i, sim });
           }
@@ -300,10 +260,7 @@ export class ServerSearchIndex {
       const topKeyword = Math.min(CANDIDATES, keyword.length);
       for (let rank = 0; rank < topKeyword; rank++) {
         const { i } = keyword[rank]!;
-        fused.set(
-          i,
-          (fused.get(i) ?? 0) + 1 / (RRF_K + rank) + (exactBoost.get(i) ?? 0),
-        );
+        fused.set(i, (fused.get(i) ?? 0) + 1 / (RRF_K + rank) + (exactBoost.get(i) ?? 0));
       }
       for (let rank = 0; rank < semantic.length; rank++) {
         const i = semantic[rank]!;
@@ -316,11 +273,7 @@ export class ServerSearchIndex {
       ranked = [...fused.entries()]
         .map(([i, score]) => ({ i, score }))
         .sort(
-          (a, b) =>
-            b.score - a.score ||
-            this._entries[b.i]!.updatedAt.localeCompare(
-              this._entries[a.i]!.updatedAt,
-            ),
+          (a, b) => b.score - a.score || this._entries[b.i]!.updatedAt.localeCompare(this._entries[a.i]!.updatedAt),
         );
     }
 

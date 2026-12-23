@@ -185,10 +185,7 @@ export interface CacheAdapter {
 }
 
 /** Minimal Fetch API signature so custom/mocked fetch implementations work cleanly. */
-export type FetchLike = (
-  input: string | URL | Request,
-  init?: RequestInit,
-) => Promise<Response>;
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 /** Options for `createRegistryIndex`. */
 export interface RegistryIndexOptions {
@@ -229,10 +226,7 @@ export interface RegistryIndexClient {
   /** Force a conditional refresh (`If-None-Match`) against `meta.json`. */
   refresh(): Promise<RegistryIndexStatus>;
   /** Search servers with optional filters and hybrid vector fusion. */
-  search(
-    query?: string,
-    options?: Omit<SearchOptions, "query">,
-  ): Promise<SearchResult>;
+  search(query?: string, options?: Omit<SearchOptions, "query">): Promise<SearchResult>;
   /** Look up an indexed server by its full reverse-DNS name. */
   getByName(name: string): Promise<IndexedServerEntry | undefined>;
   /** Resolve HTTPS icon URLs for a list of server names. */

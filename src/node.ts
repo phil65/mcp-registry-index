@@ -26,10 +26,7 @@ export function createFsCache(dir: string): CacheAdapter {
     return dirReady;
   };
 
-  async function writeAtomic(
-    key: string,
-    data: string | Uint8Array,
-  ): Promise<void> {
+  async function writeAtomic(key: string, data: string | Uint8Array): Promise<void> {
     await ensureDir();
     const target = safePath(dir, key);
     const tmp = `${target}.${process.pid}.${++tmpCounter}.tmp`;
@@ -62,9 +59,7 @@ export function createFsCache(dir: string): CacheAdapter {
     async getBytes(key: string): Promise<Uint8Array | null> {
       try {
         const buf = await readFile(safePath(dir, key));
-        return new Uint8Array(
-          buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
-        );
+        return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
       } catch {
         return null;
       }

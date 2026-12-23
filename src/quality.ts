@@ -1,15 +1,7 @@
-import type {
-  IndexedServerEntry,
-  RegistryRemote,
-  RegistryServer,
-  RegistryServerEntry,
-} from "./types.js";
+import type { IndexedServerEntry, RegistryRemote, RegistryServer, RegistryServerEntry } from "./types.js";
 
 /** Remote transports MCP clients can connect to directly over HTTP(S). */
-export const SUPPORTED_REMOTE_TYPES: ReadonlySet<string> = new Set([
-  "streamable-http",
-  "sse",
-]);
+export const SUPPORTED_REMOTE_TYPES: ReadonlySet<string> = new Set(["streamable-http", "sse"]);
 
 /** Namespaces with more entries than this are bulk-generated spam/wrappers. */
 export const DEFAULT_BULK_PUBLISHER_LIMIT = 50;
@@ -56,14 +48,9 @@ export function getConnectableRemotes(server: RegistryServer): RegistryRemote[] 
  * Headers a remote declares, as a `name -> prefilled value` map for forms/editors.
  * Values the registry provides (`value` or `default`) are prefilled; the rest stay empty.
  */
-export function getRemoteHeaderTemplate(
-  remote: RegistryRemote,
-): Record<string, string> {
+export function getRemoteHeaderTemplate(remote: RegistryRemote): Record<string, string> {
   return Object.fromEntries(
-    (remote.headers ?? []).map((header) => [
-      header.name,
-      header.value ?? header.default ?? "",
-    ]),
+    (remote.headers ?? []).map((header) => [header.name, header.value ?? header.default ?? ""]),
   );
 }
 
@@ -81,9 +68,7 @@ export function getServerDisplayName(server: RegistryServer): string {
 
 /** Best icon URL, preferring an HTTPS icon source. */
 export function getServerIcon(server: RegistryServer): string | undefined {
-  return server.icons?.find(
-    (icon) => typeof icon?.src === "string" && icon.src.startsWith("https://"),
-  )?.src;
+  return server.icons?.find((icon) => typeof icon?.src === "string" && icon.src.startsWith("https://"))?.src;
 }
 
 /** Unique lowercased package registry types (e.g. `npm`, `pypi`, `oci`, `nuget`, `mcpb`). */
@@ -125,11 +110,8 @@ export function qualityOf(server: RegistryServer, namespace: string): number {
       ? null
       : namespace.split(".").reverse().join(".").toLowerCase();
 
-  const ownHosted =
-    !!domain && hosts.some((h) => h === domain || h.endsWith(`.${domain}`));
-  const freeHosted = hosts.some((h) =>
-    FREE_HOSTS.some((f) => h === f || h.endsWith(`.${f}`)),
-  );
+  const ownHosted = !!domain && hosts.some((h) => h === domain || h.endsWith(`.${domain}`));
+  const freeHosted = hosts.some((h) => FREE_HOSTS.some((f) => h === f || h.endsWith(`.${f}`)));
 
   return (
     (ownHosted ? 2 : 0) +
@@ -209,9 +191,7 @@ function slimServer(raw: RegistryServer): RegistryServer {
  * return `null` if it is inactive, non-latest, or exposes neither connectable
  * remotes nor installable packages.
  */
-export function toIndexedEntry(
-  entry: RegistryServerEntry,
-): IndexedServerEntry | null {
+export function toIndexedEntry(entry: RegistryServerEntry): IndexedServerEntry | null {
   const meta = entry._meta?.["io.modelcontextprotocol.registry/official"];
   if (meta?.status && meta.status !== "active") return null;
   if (meta?.isLatest === false) return null;
@@ -222,9 +202,7 @@ export function toIndexedEntry(
   }
 
   const connectableRemotes = getConnectableRemotes(rawServer);
-  const remoteTypes = [
-    ...new Set(connectableRemotes.map((r) => r.type.toLowerCase())),
-  ];
+  const remoteTypes = [...new Set(connectableRemotes.map((r) => r.type.toLowerCase()))];
   const hasRemote = remoteTypes.length > 0;
 
   const packages = Array.isArray(rawServer.packages) ? rawServer.packages : [];
@@ -269,9 +247,7 @@ export function withoutBulkPublishers<T extends { namespace: string }>(
   for (const entry of entries) {
     perNamespace.set(entry.namespace, (perNamespace.get(entry.namespace) ?? 0) + 1);
   }
-  return entries.filter(
-    (entry) => (perNamespace.get(entry.namespace) ?? 0) <= limit,
-  );
+  return entries.filter((entry) => (perNamespace.get(entry.namespace) ?? 0) <= limit);
 }
 
 /**

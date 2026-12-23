@@ -1,8 +1,4 @@
-export {
-  createRegistryIndex,
-  DEFAULT_INDEX_BASE_URL,
-  DEFAULT_MAX_AGE_MS,
-} from "./client.js";
+export { createRegistryIndex, DEFAULT_INDEX_BASE_URL, DEFAULT_MAX_AGE_MS } from "./client.js";
 export {
   DEFAULT_BULK_HOST_LIMIT,
   DEFAULT_BULK_PUBLISHER_LIMIT,
@@ -20,12 +16,7 @@ export {
   withoutBulkPublishers,
   withoutBulkRemoteHosts,
 } from "./quality.js";
-export {
-  NAMESPACE_WORD_MAX_SHARE,
-  QUALITY_WEIGHT,
-  RRF_K,
-  ServerSearchIndex,
-} from "./search.js";
+export { NAMESPACE_WORD_MAX_SHARE, QUALITY_WEIGHT, RRF_K, ServerSearchIndex } from "./search.js";
 export type {
   CacheAdapter,
   FetchLike,
@@ -50,9 +41,4 @@ export type {
   VectorModelInfo,
   VectorModelName,
 } from "./types.js";
-export {
-  dequantizeInt8,
-  dotInt8WithFloat32,
-  normalizeVector,
-  quantizeNormalizedInt8,
-} from "./vectors.js";
+export { dequantizeInt8, dotInt8WithFloat32, normalizeVector, quantizeNormalizedInt8 } from "./vectors.js";

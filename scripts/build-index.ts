@@ -22,8 +22,7 @@ import {
   type VectorModelInfo,
 } from "../src/index.js";
 
-export const MCP_REGISTRY_API_BASE =
-  "https://registry.modelcontextprotocol.io/v0.1";
+export const MCP_REGISTRY_API_BASE = "https://registry.modelcontextprotocol.io/v0.1";
 export const INDEX_VERSION = 1;
 export const PAGE_SIZE = 100;
 export const OPENAI_EMBED_MODEL = "text-embedding-3-small";
@@ -31,8 +30,7 @@ export const OPENAI_DIMENSIONS = 256;
 export const OPENAI_EMBED_BATCH = 512;
 export const DEFAULT_MAX_RETRIES = 5;
 
-const sleep = (ms: number) =>
-  new Promise<void>((resolve) => setTimeout(resolve, ms));
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function isRetryableStatus(status: number): boolean {
   return status === 429 || status >= 500;
@@ -44,10 +42,7 @@ function isValidRawEntry(raw: unknown): raw is RegistryServerEntry {
   const server = record["server"];
   if (!server || typeof server !== "object") return false;
   const serverRecord = server as Record<string, unknown>;
-  return (
-    typeof serverRecord["name"] === "string" &&
-    serverRecord["name"].trim().length > 0
-  );
+  return typeof serverRecord["name"] === "string" && serverRecord["name"].trim().length > 0;
 }
 
 async function fetchWithRetry(
@@ -70,31 +65,23 @@ async function fetchWithRetry(
       if (response.ok || !isRetryableStatus(response.status)) {
         return response;
       }
-      lastError = new Error(
-        `HTTP ${response.status} ${response.statusText} for ${url}`,
-      );
+      lastError = new Error(`HTTP ${response.status} ${response.statusText} for ${url}`);
       if (attempt < maxAttempts) {
         const delay = baseDelayMs * 2 ** (attempt - 1);
-        options.log?.(
-          `Retry ${attempt}/${maxAttempts} after HTTP ${response.status} (${delay}ms)`,
-        );
+        options.log?.(`Retry ${attempt}/${maxAttempts} after HTTP ${response.status} (${delay}ms)`);
         await sleep(delay);
       }
     } catch (error) {
       lastError = error;
       if (attempt < maxAttempts) {
         const delay = baseDelayMs * 2 ** (attempt - 1);
-        options.log?.(
-          `Retry ${attempt}/${maxAttempts} after network error (${delay}ms)`,
-        );
+        options.log?.(`Retry ${attempt}/${maxAttempts} after network error (${delay}ms)`);
         await sleep(delay);
       }
     }
   }
 
-  throw lastError instanceof Error
-    ? lastError
-    : new Error(`Request failed after ${maxAttempts} attempts: ${url}`);
+  throw lastError instanceof Error ? lastError : new Error(`Request failed after ${maxAttempts} attempts: ${url}`);
 }
 
 export interface RegistryPageResult {
@@ -113,10 +100,7 @@ export async function fetchRegistryPage(options: {
   baseDelayMs?: number;
   log?: (msg: string) => void;
 }): Promise<RegistryPageResult> {
-  const apiBase = (options.apiBase ?? MCP_REGISTRY_API_BASE).replace(
-    /\/+$/,
-    "",
-  );
+  const apiBase = (options.apiBase ?? MCP_REGISTRY_API_BASE).replace(/\/+$/, "");
   const query = new URLSearchParams({
     version: "latest",
     limit: String(options.pageSize ?? PAGE_SIZE),
@@ -135,9 +119,7 @@ export async function fetchRegistryPage(options: {
   );
 
   if (!response.ok) {
-    throw new Error(
-      `MCP Registry request failed: ${response.status} ${response.statusText}`,
-    );
+    throw new Error(`MCP Registry request failed: ${response.status} ${response.statusText}`);
   }
 
   const body = (await response.json()) as {
@@ -156,8 +138,7 @@ export async function fetchRegistryPage(options: {
   }
 
   const nextCursor =
-    typeof body.metadata?.nextCursor === "string" &&
-    body.metadata.nextCursor.length > 0
+    typeof body.metadata?.nextCursor === "string" && body.metadata.nextCursor.length > 0
       ? body.metadata.nextCursor
       : undefined;
 
@@ -173,15 +154,17 @@ export interface CrawlResult {
 }
 
 /** Crawl the full official MCP Registry, normalize entries, deduplicate, and remove bulk publishers. */
-export async function crawlRegistry(options: {
-  apiBase?: string;
-  pageSize?: number;
-  bulkLimit?: number;
-  fetchImpl?: FetchLike;
-  maxAttempts?: number;
-  baseDelayMs?: number;
-  log?: (msg: string) => void;
-} = {}): Promise<CrawlResult> {
+export async function crawlRegistry(
+  options: {
+    apiBase?: string;
+    pageSize?: number;
+    bulkLimit?: number;
+    fetchImpl?: FetchLike;
+    maxAttempts?: number;
+    baseDelayMs?: number;
+    log?: (msg: string) => void;
+  } = {},
+): Promise<CrawlResult> {
   let pages = 0;
   let rawCount = 0;
   let skippedMalformed = 0;
@@ -223,16 +206,10 @@ export async function crawlRegistry(options: {
   } while (cursor);
 
   const candidates = [...byName.values()];
-  const afterNs = withoutBulkPublishers(
-    candidates,
-    options.bulkLimit ?? DEFAULT_BULK_PUBLISHER_LIMIT,
-  );
+  const afterNs = withoutBulkPublishers(candidates, options.bulkLimit ?? DEFAULT_BULK_PUBLISHER_LIMIT);
   const entries = withoutBulkRemoteHosts(afterNs, DEFAULT_BULK_HOST_LIMIT);
   entries.sort(
-    (a, b) =>
-      b.quality - a.quality ||
-      b.updatedAt.localeCompare(a.updatedAt) ||
-      a.name.localeCompare(b.name),
+    (a, b) => b.quality - a.quality || b.updatedAt.localeCompare(a.updatedAt) || a.name.localeCompare(b.name),
   );
 
   return {
@@ -267,9 +244,7 @@ export async function loadPreviousVectors(options: {
         readFile(path.join(options.previousDir, vectorFile)),
       ]);
       serversJson = JSON.parse(sRaw) as ServersFile;
-      vectorBytes = new Uint8Array(
-        vBuf.buffer.slice(vBuf.byteOffset, vBuf.byteOffset + vBuf.byteLength),
-      );
+      vectorBytes = new Uint8Array(vBuf.buffer.slice(vBuf.byteOffset, vBuf.byteOffset + vBuf.byteLength));
     } catch {
       // No previous local snapshot available.
     }
@@ -290,9 +265,7 @@ export async function loadPreviousVectors(options: {
         vectorBytes = new Uint8Array(await vRes.arrayBuffer());
       }
     } catch (error) {
-      options.log?.(
-        `Previous snapshot unavailable at ${base}: ${String(error)}`,
-      );
+      options.log?.(`Previous snapshot unavailable at ${base}: ${String(error)}`);
     }
   }
 
@@ -303,17 +276,10 @@ export async function loadPreviousVectors(options: {
     return reusable;
   }
 
-  const matrix = new Int8Array(
-    vectorBytes.buffer,
-    vectorBytes.byteOffset,
-    vectorBytes.byteLength,
-  );
+  const matrix = new Int8Array(vectorBytes.buffer, vectorBytes.byteOffset, vectorBytes.byteLength);
   for (let i = 0; i < serversJson.entries.length; i++) {
     const entry = serversJson.entries[i]!;
-    reusable.set(
-      `${entry.name}\n${getEmbedText(entry)}`,
-      matrix.slice(i * dims, (i + 1) * dims),
-    );
+    reusable.set(`${entry.name}\n${getEmbedText(entry)}`, matrix.slice(i * dims, (i + 1) * dims));
   }
   return reusable;
 }
@@ -358,9 +324,7 @@ export async function embedOpenAIBatch(options: {
 
   if (!response.ok) {
     const detail = await response.text().catch(() => "");
-    throw new Error(
-      `OpenAI embeddings request failed: ${response.status} ${response.statusText} ${detail}`.trim(),
-    );
+    throw new Error(`OpenAI embeddings request failed: ${response.status} ${response.statusText} ${detail}`.trim());
   }
 
   const body = (await response.json()) as {
@@ -368,14 +332,10 @@ export async function embedOpenAIBatch(options: {
   };
   const items = Array.isArray(body.data) ? [...body.data] : [];
   if (items.length !== options.texts.length) {
-    throw new Error(
-      `OpenAI embeddings count mismatch: expected ${options.texts.length}, got ${items.length}`,
-    );
+    throw new Error(`OpenAI embeddings count mismatch: expected ${options.texts.length}, got ${items.length}`);
   }
   items.sort((a, b) => a.index - b.index);
-  return items.map((item) =>
-    quantizeNormalizedInt8(normalizeVector(item.embedding)),
-  );
+  return items.map((item) => quantizeNormalizedInt8(normalizeVector(item.embedding)));
 }
 
 function sha256Hex(bytes: Uint8Array): string {
@@ -1137,9 +1097,7 @@ export interface BuildIndexResult {
 }
 
 /** Build `site/servers.json`, `site/meta.json`, optional OpenAI vectors, and `site/index.html`. */
-export async function buildIndex(
-  options: BuildIndexOptions,
-): Promise<BuildIndexResult> {
+export async function buildIndex(options: BuildIndexOptions): Promise<BuildIndexResult> {
   const log = options.log ?? ((msg: string) => console.log(msg));
   const crawl = await crawlRegistry({
     apiBase: options.apiBase,
@@ -1156,8 +1114,7 @@ export async function buildIndex(
   );
 
   const builtAt = new Date().toISOString();
-  const vectorsMeta: Partial<Record<"openai-256" | "potion-256", VectorModelInfo>> =
-    {};
+  const vectorsMeta: Partial<Record<"openai-256" | "potion-256", VectorModelInfo>> = {};
 
   let openaiReused = 0;
   let openaiEmbedded = 0;
@@ -1193,9 +1150,7 @@ export async function buildIndex(
     const batchSize = options.openaiBatchSize ?? OPENAI_EMBED_BATCH;
     for (let start = 0; start < pending.length; start += batchSize) {
       const batch = pending.slice(start, start + batchSize);
-      const texts = batch.map(
-        (idx) => getEmbedText(crawl.entries[idx]!) || crawl.entries[idx]!.name,
-      );
+      const texts = batch.map((idx) => getEmbedText(crawl.entries[idx]!) || crawl.entries[idx]!.name);
       const quantized = await embedOpenAIBatch({
         texts,
         apiKey,
@@ -1211,11 +1166,7 @@ export async function buildIndex(
       openaiEmbedded += batch.length;
     }
 
-    const bytes = new Uint8Array(
-      matrix.buffer,
-      matrix.byteOffset,
-      matrix.byteLength,
-    );
+    const bytes = new Uint8Array(matrix.buffer, matrix.byteOffset, matrix.byteLength);
     await writeFile(path.join(options.outDir, vectorFile), bytes);
     vectorsMeta["openai-256"] = {
       file: vectorFile,
@@ -1225,9 +1176,7 @@ export async function buildIndex(
       byteLength: bytes.byteLength,
       sha256: sha256Hex(bytes),
     };
-    log(
-      `OpenAI vectors: ${openaiReused} reused, ${openaiEmbedded} newly embedded`,
-    );
+    log(`OpenAI vectors: ${openaiReused} reused, ${openaiEmbedded} newly embedded`);
   }
 
   const serversPayload: ServersFile = {
@@ -1251,36 +1200,14 @@ export async function buildIndex(
   };
 
   const browserItems = crawl.entries.map(toBrowserItem);
-  const topItems = [...browserItems]
-    .sort((a, b) => b.q - a.q || (b.u > a.u ? 1 : -1))
-    .slice(0, 1000);
+  const topItems = [...browserItems].sort((a, b) => b.q - a.q || (b.u > a.u ? 1 : -1)).slice(0, 1000);
 
   await Promise.all([
-    writeFile(
-      path.join(options.outDir, "servers.json"),
-      JSON.stringify(serversPayload),
-      "utf8",
-    ),
-    writeFile(
-      path.join(options.outDir, "browser.json"),
-      JSON.stringify(browserItems),
-      "utf8",
-    ),
-    writeFile(
-      path.join(options.outDir, "top.json"),
-      JSON.stringify(topItems),
-      "utf8",
-    ),
-    writeFile(
-      path.join(options.outDir, "meta.json"),
-      JSON.stringify(meta, null, 2) + "\n",
-      "utf8",
-    ),
-    writeFile(
-      path.join(options.outDir, "index.html"),
-      renderStatusHtml(meta),
-      "utf8",
-    ),
+    writeFile(path.join(options.outDir, "servers.json"), JSON.stringify(serversPayload), "utf8"),
+    writeFile(path.join(options.outDir, "browser.json"), JSON.stringify(browserItems), "utf8"),
+    writeFile(path.join(options.outDir, "top.json"), JSON.stringify(topItems), "utf8"),
+    writeFile(path.join(options.outDir, "meta.json"), JSON.stringify(meta, null, 2) + "\n", "utf8"),
+    writeFile(path.join(options.outDir, "index.html"), renderStatusHtml(meta), "utf8"),
     writeFile(path.join(options.outDir, ".nojekyll"), "", "utf8"),
   ]);
 

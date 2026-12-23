@@ -27,20 +27,22 @@ import {
 } from "../src/index.js";
 import { createFsCache } from "../src/node.js";
 
-function makeRawEntry(
-  overrides: {
-    name: string;
-    title?: string;
-    description?: string;
-    remotes?: { type: string; url: string; headers?: { name: string; isRequired?: boolean; value?: string; default?: string }[] }[];
-    packages?: { registryType: string; identifier: string }[];
-    icons?: { src: string }[];
-    repositoryUrl?: string;
-    status?: string;
-    isLatest?: boolean;
-    updatedAt?: string;
-  },
-): RegistryServerEntry {
+function makeRawEntry(overrides: {
+  name: string;
+  title?: string;
+  description?: string;
+  remotes?: {
+    type: string;
+    url: string;
+    headers?: { name: string; isRequired?: boolean; value?: string; default?: string }[];
+  }[];
+  packages?: { registryType: string; identifier: string }[];
+  icons?: { src: string }[];
+  repositoryUrl?: string;
+  status?: string;
+  isLatest?: boolean;
+  updatedAt?: string;
+}): RegistryServerEntry {
   return {
     server: {
       name: overrides.name,
@@ -49,9 +51,7 @@ function makeRawEntry(
       remotes: overrides.remotes,
       packages: overrides.packages,
       icons: overrides.icons,
-      repository: overrides.repositoryUrl
-        ? { url: overrides.repositoryUrl }
-        : undefined,
+      repository: overrides.repositoryUrl ? { url: overrides.repositoryUrl } : undefined,
     },
     _meta: {
       "io.modelcontextprotocol.registry/official": {
@@ -63,9 +63,7 @@ function makeRawEntry(
   };
 }
 
-function makeIndexed(
-  overrides: Parameters<typeof makeRawEntry>[0],
-): IndexedServerEntry {
+function makeIndexed(overrides: Parameters<typeof makeRawEntry>[0]): IndexedServerEntry {
   const entry = toIndexedEntry(makeRawEntry(overrides));
   if (!entry) throw new Error(`Expected valid entry for ${overrides.name}`);
   return entry;
@@ -147,19 +145,14 @@ describe("quality heuristics & helpers", () => {
       ),
     ).toBeNull();
 
-    expect(
-      toIndexedEntry(makeRawEntry({ name: "com.empty/nothing" })),
-    ).toBeNull();
+    expect(toIndexedEntry(makeRawEntry({ name: "com.empty/nothing" }))).toBeNull();
   });
 
   test("remote header, display name, and icon helpers work", () => {
     const entry = makeIndexed({
       name: "com.example/cool-tool",
       title: "Cool Tool",
-      icons: [
-        { src: "http://insecure.example/icon.png" },
-        { src: "https://example.com/icon.svg" },
-      ],
+      icons: [{ src: "http://insecure.example/icon.png" }, { src: "https://example.com/icon.svg" }],
       remotes: [
         {
           type: "streamable-http",
@@ -185,9 +178,7 @@ describe("quality heuristics & helpers", () => {
     });
     expect(remoteRequiredHeaders(remotes[0]!)).toEqual(["Authorization"]);
     expect(getServerDisplayName(entry.server)).toBe("Cool Tool");
-    expect(getServerDisplayName({ name: "com.example/only-name" })).toBe(
-      "only-name",
-    );
+    expect(getServerDisplayName({ name: "com.example/only-name" })).toBe("only-name");
     expect(getServerIcon(entry.server)).toBe("https://example.com/icon.svg");
   });
 
@@ -382,14 +373,10 @@ describe("ServerSearchIndex hybrid RRF search", () => {
     expect(stdio.total).toBe(3);
 
     const sseOnly = index.search({ transport: "sse" });
-    expect(sseOnly.entries.map((e) => e.name)).toEqual([
-      "io.github.alice/notes-helper",
-    ]);
+    expect(sseOnly.entries.map((e) => e.name)).toEqual(["io.github.alice/notes-helper"]);
 
     const pypiOnly = index.search({ packageType: "pypi" });
-    expect(pypiOnly.entries.map((e) => e.name)).toEqual([
-      "io.github.carol/forecast",
-    ]);
+    expect(pypiOnly.entries.map((e) => e.name)).toEqual(["io.github.carol/forecast"]);
 
     const page1 = index.search({ limit: 2, offset: 0 });
     expect(page1.entries).toHaveLength(2);
@@ -567,9 +554,7 @@ describe("createRegistryIndex with local HTTP server & createFsCache", () => {
       expect(statusV2.etag).toBe('"v2"');
       expect(hits.servers).toBe(2);
       expect(hits.vectors).toBe(2);
-      expect((await client2.getByName("com.example/extra"))?.title).toBe(
-        "Extra Server",
-      );
+      expect((await client2.getByName("com.example/extra"))?.title).toBe("Extra Server");
 
       // Offline graceful fallback: server returns 503, fresh client uses disk cache!
       failAll = true;
@@ -581,9 +566,7 @@ describe("createRegistryIndex with local HTTP server & createFsCache", () => {
       });
       const fallbackRes = await client3.search("notion");
       expect(fallbackRes.entries[0]?.name).toBe("com.notion/mcp");
-      expect((await client3.getIcons(["com.notion/mcp"])).get("com.notion/mcp")).toBe(
-        "https://notion.com/icon.png",
-      );
+      expect((await client3.getIcons(["com.notion/mcp"])).get("com.notion/mcp")).toBe("https://notion.com/icon.png");
     } finally {
       server.close();
       await rm(cacheDir, { recursive: true, force: true });
@@ -607,9 +590,7 @@ describe("buildIndex crawler, retry, pagination & incremental OpenAI vectors", (
       });
       const prevVec = new Int8Array(256);
       prevVec[0] = 127;
-      await import("node:fs/promises").then((fs) =>
-        fs.mkdir(prevDir, { recursive: true }),
-      );
+      await import("node:fs/promises").then((fs) => fs.mkdir(prevDir, { recursive: true }));
       await writeFile(
         path.join(prevDir, "servers.json"),
         JSON.stringify({
@@ -618,20 +599,14 @@ describe("buildIndex crawler, retry, pagination & incremental OpenAI vectors", (
           entries: [unchangedEntry],
         }),
       );
-      await writeFile(
-        path.join(prevDir, "vectors-openai-256.i8.bin"),
-        Buffer.from(prevVec.buffer),
-      );
+      await writeFile(path.join(prevDir, "vectors-openai-256.i8.bin"), Buffer.from(prevVec.buffer));
 
       let page1Attempts = 0;
       let page2Attempts = 0;
       let openaiCalls = 0;
       let openaiEmbeddedTexts: string[] = [];
 
-      const mockFetch = async (
-        input: string | URL | Request,
-        init?: RequestInit,
-      ): Promise<Response> => {
+      const mockFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
         const url = typeof input === "string" ? input : input.toString();
 
         if (url.startsWith("https://mock.registry/v0.1/servers")) {
@@ -653,9 +628,7 @@ describe("buildIndex crawler, retry, pagination & incremental OpenAI vectors", (
                     name: "com.notion/mcp",
                     title: "Notion",
                     description: "Workspace docs",
-                    remotes: [
-                      { type: "streamable-http", url: "https://mcp.notion.com" },
-                    ],
+                    remotes: [{ type: "streamable-http", url: "https://mcp.notion.com" }],
                   }),
                   { malformed: true }, // should be skipped safely
                   null,
@@ -746,20 +719,12 @@ describe("buildIndex crawler, retry, pagination & incremental OpenAI vectors", (
       expect(openaiEmbeddedTexts).toHaveLength(1);
       expect(openaiEmbeddedTexts[0]).toContain("SQLite");
 
-      const metaOnDisk = JSON.parse(
-        await readFile(path.join(outDir, "meta.json"), "utf8"),
-      ) as IndexMeta;
+      const metaOnDisk = JSON.parse(await readFile(path.join(outDir, "meta.json"), "utf8")) as IndexMeta;
       expect(metaOnDisk.vectors["openai-256"]?.byteLength).toBe(2 * 256);
       expect(metaOnDisk.vectors["openai-256"]?.sha256).toHaveLength(64);
 
-      const vecBytes = await readFile(
-        path.join(outDir, "vectors-openai-256.i8.bin"),
-      );
-      const matrix = new Int8Array(
-        vecBytes.buffer,
-        vecBytes.byteOffset,
-        vecBytes.byteLength,
-      );
+      const vecBytes = await readFile(path.join(outDir, "vectors-openai-256.i8.bin"));
+      const matrix = new Int8Array(vecBytes.buffer, vecBytes.byteOffset, vecBytes.byteLength);
       // Notion is sorted #1 (higher quality) -> reused vector has index 0 = 127
       expect(matrix[0]).toBe(127);
       // SQLite is #2 -> newly embedded vector has index 1 = 127

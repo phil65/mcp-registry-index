@@ -151,20 +151,13 @@ console.log(
 );
 `,
   );
-  execFileSync(
-    "bun",
-    ["build", "browser-entry.js", "--target=browser", "--outfile=browser-bundle.js"],
-    { cwd: consumerDir, stdio: "pipe" },
-  );
+  execFileSync("bun", ["build", "browser-entry.js", "--target=browser", "--outfile=browser-bundle.js"], {
+    cwd: consumerDir,
+    stdio: "pipe",
+  });
   const bundleText = readFileSync(join(consumerDir, "browser-bundle.js"), "utf8");
-  assert.equal(
-    /node:[a-z0-9_/-]+/i.test(bundleText),
-    false,
-    "Browser bundle must contain ZERO node:* imports",
-  );
-  console.log(
-    `PASS: Browser bundle clean (${(bundleText.length / 1024).toFixed(1)} KB, zero node:* imports)`,
-  );
+  assert.equal(/node:[a-z0-9_/-]+/i.test(bundleText), false, "Browser bundle must contain ZERO node:* imports");
+  console.log(`PASS: Browser bundle clean (${(bundleText.length / 1024).toFixed(1)} KB, zero node:* imports)`);
 
   // 5. External Node ESM runtime check (both "." and "./node")
   writeFileSync(

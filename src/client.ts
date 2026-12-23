@@ -16,8 +16,7 @@ import type {
 import { normalizeVector } from "./vectors.js";
 
 /** Default CDN/GitHub Pages base URL hosting the daily MCP Registry snapshot. */
-export const DEFAULT_INDEX_BASE_URL =
-  "https://phil65.github.io/mcp-registry-index";
+export const DEFAULT_INDEX_BASE_URL = "https://phil65.github.io/mcp-registry-index";
 
 /** Default staleness window before `load()` revalidates `meta.json` (24 hours). */
 export const DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
@@ -43,19 +42,13 @@ function bytesToInt8Array(bytes: Uint8Array): Int8Array {
  * dependencies. Pass `createFsCache(dir)` from `mcp-registry-index/node` for
  * persistent disk caching in Node/Bun.
  */
-export function createRegistryIndex(
-  options: RegistryIndexOptions = {},
-): RegistryIndexClient {
-  const baseUrl = (options.baseUrl ?? DEFAULT_INDEX_BASE_URL).replace(
-    /\/+$/,
-    "",
-  );
+export function createRegistryIndex(options: RegistryIndexOptions = {}): RegistryIndexClient {
+  const baseUrl = (options.baseUrl ?? DEFAULT_INDEX_BASE_URL).replace(/\/+$/, "");
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
   const cache: CacheAdapter | undefined = options.cache;
   const fetchImpl: FetchLike = options.fetch ?? fetch;
   const embedQueryFn = options.embedQuery;
-  const requestedModel: VectorModelName | null | undefined =
-    options.vectorModel;
+  const requestedModel: VectorModelName | null | undefined = options.vectorModel;
 
   let index: ServerSearchIndex | null = null;
   let meta: IndexMeta | null = null;
@@ -67,9 +60,7 @@ export function createRegistryIndex(
 
   const queryEmbeddings = new Map<string, Float32Array>();
 
-  function resolveVectorModel(
-    availableMeta: IndexMeta,
-  ): { model: VectorModelName; info: VectorModelInfo } | null {
+  function resolveVectorModel(availableMeta: IndexMeta): { model: VectorModelName; info: VectorModelInfo } | null {
     if (requestedModel === null) return null;
     if (requestedModel !== undefined) {
       const info = availableMeta.vectors?.[requestedModel];
@@ -109,13 +100,12 @@ export function createRegistryIndex(
     if (!cache) return false;
 
     try {
-      const [metaRaw, serversRaw, cachedEtag, cachedCheckedAt] =
-        await Promise.all([
-          cache.getText(CACHE_KEY_META),
-          cache.getText(CACHE_KEY_SERVERS),
-          cache.getText(CACHE_KEY_ETAG),
-          cache.getText(CACHE_KEY_CHECKED_AT),
-        ]);
+      const [metaRaw, serversRaw, cachedEtag, cachedCheckedAt] = await Promise.all([
+        cache.getText(CACHE_KEY_META),
+        cache.getText(CACHE_KEY_SERVERS),
+        cache.getText(CACHE_KEY_ETAG),
+        cache.getText(CACHE_KEY_CHECKED_AT),
+      ]);
 
       if (!metaRaw || !serversRaw) return false;
       const parsedMeta = JSON.parse(metaRaw) as IndexMeta;
@@ -128,11 +118,8 @@ export function createRegistryIndex(
       let loadedModel: VectorModelName | null = null;
 
       if (resolved) {
-        const cachedBytes = await cache.getBytes(
-          vectorCacheKey(resolved.model),
-        );
-        const expectedBytes =
-          parsedServers.entries.length * resolved.info.dimensions;
+        const cachedBytes = await cache.getBytes(vectorCacheKey(resolved.model));
+        const expectedBytes = parsedServers.entries.length * resolved.info.dimensions;
         if (cachedBytes && cachedBytes.byteLength === expectedBytes) {
           vectors = bytesToInt8Array(cachedBytes);
           dimensions = resolved.info.dimensions;
@@ -140,11 +127,7 @@ export function createRegistryIndex(
         }
       }
 
-      index = new ServerSearchIndex(
-        parsedServers.entries,
-        vectors,
-        dimensions || undefined,
-      );
+      index = new ServerSearchIndex(parsedServers.entries, vectors, dimensions || undefined);
       meta = parsedMeta;
       activeVectorModel = loadedModel;
       etag = cachedEtag?.trim() || null;
@@ -162,9 +145,7 @@ export function createRegistryIndex(
   ): Promise<Int8Array> {
     const res = await fetchImpl(`${baseUrl}/${resolved.info.file}`);
     if (!res.ok) {
-      throw new Error(
-        `Failed to fetch vectors (${resolved.info.file}): ${res.status} ${res.statusText}`,
-      );
+      throw new Error(`Failed to fetch vectors (${resolved.info.file}): ${res.status} ${res.statusText}`);
     }
     const bytes = new Uint8Array(await res.arrayBuffer());
     const expected = entryCount * resolved.info.dimensions;
@@ -195,11 +176,7 @@ export function createRegistryIndex(
         const resolved = resolveVectorModel(meta);
         if (resolved && activeVectorModel !== resolved.model) {
           const vectors = await downloadVectors(resolved, index.size);
-          index = new ServerSearchIndex(
-            index.entries,
-            vectors,
-            resolved.info.dimensions,
-          );
+          index = new ServerSearchIndex(index.entries, vectors, resolved.info.dimensions);
           activeVectorModel = resolved.model;
         }
         lastCheckedAt = Date.now();
@@ -210,9 +187,7 @@ export function createRegistryIndex(
       }
 
       if (!metaRes.ok) {
-        throw new Error(
-          `Failed to fetch index meta.json: ${metaRes.status} ${metaRes.statusText}`,
-        );
+        throw new Error(`Failed to fetch index meta.json: ${metaRes.status} ${metaRes.statusText}`);
       }
 
       const nextMetaText = await metaRes.text();
@@ -221,19 +196,10 @@ export function createRegistryIndex(
       const resolved = resolveVectorModel(nextMeta);
 
       // Skip re-downloading servers.json if builtAt is identical and we already hold it.
-      if (
-        index &&
-        meta &&
-        meta.builtAt === nextMeta.builtAt &&
-        index.size === nextMeta.serverCount
-      ) {
+      if (index && meta && meta.builtAt === nextMeta.builtAt && index.size === nextMeta.serverCount) {
         if (resolved && activeVectorModel !== resolved.model) {
           const vectors = await downloadVectors(resolved, index.size);
-          index = new ServerSearchIndex(
-            index.entries,
-            vectors,
-            resolved.info.dimensions,
-          );
+          index = new ServerSearchIndex(index.entries, vectors, resolved.info.dimensions);
           activeVectorModel = resolved.model;
         }
         meta = nextMeta;
@@ -242,9 +208,7 @@ export function createRegistryIndex(
         if (cache) {
           await Promise.all([
             cache.setText(CACHE_KEY_META, nextMetaText),
-            nextEtag
-              ? cache.setText(CACHE_KEY_ETAG, nextEtag)
-              : Promise.resolve(),
+            nextEtag ? cache.setText(CACHE_KEY_ETAG, nextEtag) : Promise.resolve(),
             cache.setText(CACHE_KEY_CHECKED_AT, String(lastCheckedAt)),
           ]);
         }
@@ -256,9 +220,7 @@ export function createRegistryIndex(
         headers: { Accept: "application/json" },
       }).then(async (res) => {
         if (!res.ok) {
-          throw new Error(
-            `Failed to fetch ${serversFile}: ${res.status} ${res.statusText}`,
-          );
+          throw new Error(`Failed to fetch ${serversFile}: ${res.status} ${res.statusText}`);
         }
         return res.text();
       });
@@ -266,18 +228,13 @@ export function createRegistryIndex(
       const vectorsPromise = resolved
         ? fetchImpl(`${baseUrl}/${resolved.info.file}`).then(async (res) => {
             if (!res.ok) {
-              throw new Error(
-                `Failed to fetch ${resolved.info.file}: ${res.status} ${res.statusText}`,
-              );
+              throw new Error(`Failed to fetch ${resolved.info.file}: ${res.status} ${res.statusText}`);
             }
             return new Uint8Array(await res.arrayBuffer());
           })
         : Promise.resolve<Uint8Array | null>(null);
 
-      const [serversText, vectorBytes] = await Promise.all([
-        serversPromise,
-        vectorsPromise,
-      ]);
+      const [serversText, vectorBytes] = await Promise.all([serversPromise, vectorsPromise]);
 
       const parsedServers = JSON.parse(serversText) as ServersFile;
       if (!Array.isArray(parsedServers.entries)) {
@@ -289,8 +246,7 @@ export function createRegistryIndex(
       let loadedModel: VectorModelName | null = null;
 
       if (resolved && vectorBytes) {
-        const expected =
-          parsedServers.entries.length * resolved.info.dimensions;
+        const expected = parsedServers.entries.length * resolved.info.dimensions;
         if (vectorBytes.byteLength !== expected) {
           throw new Error(
             `Vector file ${resolved.info.file} byte length mismatch: expected ${expected}, got ${vectorBytes.byteLength}`,
@@ -301,11 +257,7 @@ export function createRegistryIndex(
         loadedModel = resolved.model;
       }
 
-      index = new ServerSearchIndex(
-        parsedServers.entries,
-        vectors,
-        dimensions || undefined,
-      );
+      index = new ServerSearchIndex(parsedServers.entries, vectors, dimensions || undefined);
       meta = nextMeta;
       activeVectorModel = loadedModel;
       etag = nextEtag;
@@ -360,10 +312,7 @@ export function createRegistryIndex(
     return index;
   }
 
-  async function resolveQueryVector(
-    query: string,
-    loadedIndex: ServerSearchIndex,
-  ): Promise<Float32Array | null> {
+  async function resolveQueryVector(query: string, loadedIndex: ServerSearchIndex): Promise<Float32Array | null> {
     if (!embedQueryFn || !loadedIndex.hasVectors) return null;
     const key = query.toLowerCase();
     const cached = queryEmbeddings.get(key);
@@ -390,10 +339,7 @@ export function createRegistryIndex(
 
     refresh,
 
-    async search(
-      query?: string,
-      opts: Omit<SearchOptions, "query"> = {},
-    ): Promise<SearchResult> {
+    async search(query?: string, opts: Omit<SearchOptions, "query"> = {}): Promise<SearchResult> {
       const loadedIndex = await ensureLoaded();
       const trimmed = query?.trim() ?? "";
       let queryVector = opts.queryVector;

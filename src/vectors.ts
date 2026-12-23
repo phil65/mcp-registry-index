@@ -34,11 +34,7 @@ export function quantizeNormalizedInt8(unitVec: ArrayLike<number>): Int8Array {
  * `offset` and a unit-normalized `Float32Array` query vector, without
  * allocating per-row temporary arrays.
  */
-export function dotInt8WithFloat32(
-  matrix: Int8Array,
-  offset: number,
-  queryUnitVec: Float32Array,
-): number {
+export function dotInt8WithFloat32(matrix: Int8Array, offset: number, queryUnitVec: Float32Array): number {
   let dot = 0;
   const len = queryUnitVec.length;
   for (let i = 0; i < len; i++) {
@@ -48,11 +44,7 @@ export function dotInt8WithFloat32(
 }
 
 /** Dequantize a slice of an `Int8Array` vector matrix back to `Float32Array`. */
-export function dequantizeInt8(
-  matrix: Int8Array,
-  offset = 0,
-  length = matrix.length - offset,
-): Float32Array {
+export function dequantizeInt8(matrix: Int8Array, offset = 0, length = matrix.length - offset): Float32Array {
   const out = new Float32Array(length);
   for (let i = 0; i < length; i++) {
     out[i] = matrix[offset + i]! / 127;

@@ -339,4 +339,49 @@ describe("issue #12: stale cache refresh applies backoff and fetch timeout", () 
     expect(receivedSignal).toBeDefined();
     expect(res.entries[0]?.name).toBe("a.b/one");
   });
+
+  test("a slow but steady download is not cut off by the timeout", async () => {
+    const files = { "meta.json": JSON.stringify({ version: 1, builtAt: "A", serverCount: 0, vectors: {} }) };
+    const slow = JSON.stringify({ version: 1, builtAt: "A", entries: [] });
+    const client = createRegistryIndex({
+      fetchTimeoutMs: 100,
+      fetch: async (input, init) => {
+        if (String(input).endsWith("meta.json")) return new Response(files["meta.json"]);
+        let at = 0;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            init?.signal?.addEventListener("abort", () => controller.error(init.signal!.reason));
+          },
+          async pull(controller) {
+            await Bun.sleep(30);
+            if (at >= slow.length) return controller.close();
+            controller.enqueue(new TextEncoder().encode(slow.slice(at, (at += 6))));
+          },
+        });
+        return new Response(body);
+      },
+    });
+    const status = await client.refresh();
+    expect(status.builtAt).toBe("A");
+  });
+
+  test("a download that stops halfway is given up", async () => {
+    const client = createRegistryIndex({
+      fetchTimeoutMs: 50,
+      fetch: async (input, init) => {
+        if (String(input).endsWith("meta.json")) {
+          return new Response(JSON.stringify({ version: 1, builtAt: "A", serverCount: 0, vectors: {} }));
+        }
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"version":1'));
+              init?.signal?.addEventListener("abort", () => controller.error(init.signal!.reason));
+            },
+          }),
+        );
+      },
+    });
+    await expect(client.refresh()).rejects.toThrow("No data from");
+  });
 });

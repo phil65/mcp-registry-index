@@ -215,7 +215,7 @@ export interface RegistryIndexOptions {
   embedQuery?: (query: string) => Promise<Float32Array | number[] | null>;
   /** Maximum age (ms) before `load()` checks `meta.json` with `If-None-Match`. Default: 24h. */
   maxAgeMs?: number;
-  /** Per-request network timeout (ms) applied via `AbortSignal.timeout`. Default: 15s. */
+  /** Give a request up when no data arrives for this long (ms); 0 turns it off. Default: 15s. */
   fetchTimeoutMs?: number;
   /** Backoff (ms) after a failed refresh before automatic refreshes retry. Default: 5m. */
   failureBackoffMs?: number;

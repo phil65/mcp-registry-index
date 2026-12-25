@@ -335,3 +335,46 @@ describe("issue #9 & #7: browser page snippets and verified domain flag", () => 
     ]);
   });
 });
+
+describe("search of the browser page", () => {
+  /** Runs the page's `runFilter` on its items without a DOM. */
+  function searchPage(html: string, items: Record<string, unknown>[], query: string, filter = "all"): string[] {
+    const from = html.indexOf("function colorFor");
+    const run = new Function(
+      "raw",
+      "searchInput",
+      "activeFilter",
+      `let items, filtered, shown, fullLoaded = true;
+      const sortSelect = { value: "quality" }, grid = {}, statusLine = {}, renderMore = () => {};
+      ${html.slice(from, html.indexOf("function makeIcon"))}
+      items = prep(raw);
+      runFilter();
+      return filtered.map((it) => it.n);`,
+    ) as (raw: unknown, searchInput: { value: string }, activeFilter: string) => string[];
+    return run(items, { value: query }, filter);
+  }
+
+  test("finds registry names, words of any script, and only stdio packages with that filter", async () => {
+    const npm = (type: string) => ({ registryType: "npm", identifier: "x", transport: { type } });
+    const own = { type: "streamable-http", url: "https://mcp.acme-company.com/mcp" };
+    const { html, byName } = await buildPage([
+      makeRaw("com.acme-company/notion-mcp-server", {
+        title: "MCP server for com.notion",
+        repository: { url: "https://github.com/a/b" },
+        remotes: [own],
+      }),
+      makeRaw("com.notion/mcp", { remotes: [{ ...own, url: "https://notion.example.com/mcp" }] }),
+      makeRaw("io.github.x/tianqi", { title: "查询天气预报", packages: [npm("streamable-http")] }),
+      makeRaw("io.github.y/погода", { description: "Прогноз погоды", packages: [npm("stdio")] }),
+    ]);
+    const search = (query: string, filter?: string) => searchPage(html, [...byName.values()], query, filter);
+
+    expect(search("com.notion/mcp")[0]).toBe("com.notion/mcp");
+    expect(search("notion mcp server")[0]).toBe("com.notion/mcp");
+    expect(search("天气")).toEqual(["io.github.x/tianqi"]);
+    expect(search("Погода")).toEqual(["io.github.y/погода"]);
+    // "server" alone finds nothing more than what is asked for
+    expect(search("погода mcp server")).toEqual(["io.github.y/погода"]);
+    expect(search("", "stdio")).toEqual(["io.github.y/погода"]);
+  });
+});

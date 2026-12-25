@@ -129,7 +129,8 @@ function matchWord(text: string, { word, stem }: QueryWord): number {
   return best;
 }
 
-function hasStdioPackage(entry: IndexedServerEntry): boolean {
+/** Whether a package of the server talks over stdio, which is also assumed where the registry says nothing. */
+export function hasStdioPackage(entry: IndexedServerEntry): boolean {
   if (!entry.hasPackages) return false;
   const packages = entry.server?.packages;
   if (!Array.isArray(packages) || packages.length === 0) return true;

@@ -25,6 +25,7 @@ import {
   type ServersFile,
   type VectorModelInfo,
 } from "../src/index.js";
+import { hasStdioPackage } from "../src/search.js";
 
 export const MCP_REGISTRY_API_BASE = "https://registry.modelcontextprotocol.io/v0.1";
 export const INDEX_VERSION = 1;
@@ -381,6 +382,8 @@ interface BrowserServerItem {
   rt?: string[];
   /** Package registry types */
   pt?: string[];
+  /** 1 when a package talks over stdio */
+  io?: 1;
   /** Connectable remotes */
   r?: { t: string; u: string; h?: Record<string, string> }[];
   /** Stdio/installable packages, with the environment variables ("" to fill in) and arguments they need */
@@ -460,6 +463,7 @@ function toBrowserItem(entry: IndexedServerEntry): BrowserServerItem {
   if (entry.title) item.t = entry.title;
   if (entry.remoteTypes.length > 0) item.rt = entry.remoteTypes;
   if (entry.packageTypes.length > 0) item.pt = entry.packageTypes;
+  if (hasStdioPackage(entry)) item.io = 1;
   if (remotes.length > 0) {
     item.r = remotes.slice(0, 2).map((rem) => {
       const req = remoteRequiredHeaders(rem);
@@ -807,14 +811,28 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
       return "hsl(" + (Math.abs(h) % 360) + " 58% 42%)";
     }
 
+    // As in src/search.ts
+    const STOPWORDS = new Set(["a", "an", "and", "for", "in", "mcp", "me", "my", "of", "on", "server", "the", "to", "with"]);
+
+    function singular(w) {
+      return w.length > 4 && w.endsWith("s") ? w.slice(0, -1) : w;
+    }
+
     function tokenize(q) {
-      return q.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 2)
-        .map((w) => (w.length > 4 && w.endsWith("s") ? w.slice(0, -1) : w));
+      const raw = q.toLowerCase().split(/[^\\p{L}\\p{N}]+/u).filter((w) => w.length >= 2).map(singular);
+      const words = raw.filter((w) => !STOPWORDS.has(w));
+      return [...new Set(words.length > 0 ? words : raw)];
+    }
+
+    // "github" for "github mcp server"
+    function queryCore(q) {
+      return q.split(/\\s+/).filter((w) => !STOPWORDS.has(singular(w))).join(" ") || q;
     }
 
     function prep(raw) {
       return raw.map((it) => ({
         ...it,
+        _n: it.n.toLowerCase(),
         _s: it.s.toLowerCase(),
         _t: (it.t || "").toLowerCase(),
         _d: (it.d || "").toLowerCase(),
@@ -825,13 +843,14 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
     function runFilter() {
       const q = searchInput.value.trim().toLowerCase();
       const words = q ? tokenize(q) : [];
+      const core = queryCore(q);
       const sortBy = sortSelect.value;
 
       const matches = [];
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
         if (activeFilter === "remote" && !(it.rt && it.rt.length)) continue;
-        if (activeFilter === "stdio" && !(it.pt && it.pt.length)) continue;
+        if (activeFilter === "stdio" && !it.io) continue;
         if (activeFilter === "verified" && !it.v) continue;
 
         if (!q) {
@@ -839,7 +858,8 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
           continue;
         }
         let score = 0;
-        if (it._p === q) score += 8;
+        if (it._n === q || it._n === core) score += 20;
+        if (it._p === q || it._p === core) score += 8;
         if (it._s === q || it._t === q) score += 6;
         else if (it._s.startsWith(q) || it._t.startsWith(q)) score += 3;
 

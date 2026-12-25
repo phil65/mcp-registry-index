@@ -201,6 +201,10 @@ export interface RegistryIndexOptions {
   embedQuery?: (query: string) => Promise<Float32Array | number[] | null>;
   /** Maximum age (ms) before `load()` checks `meta.json` with `If-None-Match`. Default: 24h. */
   maxAgeMs?: number;
+  /** Per-request network timeout (ms) applied via `AbortSignal.timeout`. Default: 15s. */
+  fetchTimeoutMs?: number;
+  /** Backoff (ms) after a failed refresh before automatic refreshes retry. Default: 5m. */
+  failureBackoffMs?: number;
   /** Optional persistent cache adapter (see `mcp-registry-index/node` for `createFsCache`). */
   cache?: CacheAdapter;
   /** Custom `fetch` implementation. Defaults to global `fetch`. */

@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+import http.server
+import json
+import logging
+from pathlib import Path
+import sys
+import tempfile
+import threading
+from typing import Any
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
+
+from mcp_registry_index import RegistryIndex
+
+
+class _MockRegistryServer:
+    def __init__(self) -> None:
+        self.cur = "old"
+        self.fail: tuple[str, int | str] | None = None
+        self.log: list[str] = []
+        parent = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if (
+                    self.path == "/meta.json"
+                    and self.headers.get("If-None-Match") == f'"{parent.cur}"'
+                ):
+                    parent.log.append("meta.json 304")
+                    self.send_response(304)
+                    self.end_headers()
+                    return
+                parent.log.append(self.path.lstrip("/"))
+                entry = {
+                    "name": f"a.b/{parent.cur}",
+                    "shortName": parent.cur,
+                    "namespace": "a.b",
+                    "publisher": "b",
+                    "quality": 0.0,
+                    "updatedAt": "2026-06-01T00:00:00.000Z",
+                }
+                bodies = {
+                    "/meta.json": json.dumps(
+                        {
+                            "version": 1,
+                            "builtAt": parent.cur,
+                            "serversFile": "servers.json",
+                            "vectors": {"potion-256": {"file": "v.bin", "dimensions": 256}},
+                        }
+                    ).encode(),
+                    "/servers.json": json.dumps(
+                        {"version": 1, "builtAt": parent.cur, "entries": [entry]}
+                    ).encode(),
+                    "/v.bin": bytes(256),
+                }
+                body = bodies[self.path]
+                broken = parent.fail is not None and self.path == parent.fail[0]
+                if broken and parent.fail is not None and parent.fail[1] == 503:
+                    self.send_response(503)
+                    self.send_header("Content-Length", "4")
+                    self.end_headers()
+                    self.wfile.write(b"down")
+                    return
+                self.send_response(200)
+                self.send_header("ETag", f'"{parent.cur}"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[:20] if broken else body)
+
+        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self._srv.server_port}"
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+def test_issue_5_failed_servers_download_does_not_poison_etag(tmp_path: Path) -> None:
+    srv = _MockRegistryServer()
+    try:
+        for mode in (503, "cut"):
+            cache = tmp_path / f"case-{mode}"
+            srv.cur, srv.fail = "old", None
+            ix1 = RegistryIndex(base_url=srv.base_url, cache_dir=cache)
+            ix1.refresh()
+            assert [e["name"] for e in ix1.entries] == ["a.b/old"]
+            assert ix1._vectors is not None
+
+            # Update fails with 503 or mid-stream disconnect: must fall back to cached 'old'
+            srv.cur, srv.fail = "new", ("/servers.json", mode)
+            ix2 = RegistryIndex(base_url=srv.base_url, cache_dir=cache)
+            ix2.refresh()
+            assert [e["name"] for e in ix2.entries] == ["a.b/old"]
+            assert ix2._vectors is not None
+
+            # Server recovers: next refresh MUST NOT get 304 for stale data; must fetch 'new'
+            srv.fail = None
+            srv.log.clear()
+            ix3 = RegistryIndex(base_url=srv.base_url, cache_dir=cache)
+            ix3.refresh()
+            assert [e["name"] for e in ix3.entries] == ["a.b/new"]
+            assert ix3._vectors is not None
+            assert "meta.json 304" not in srv.log
+    finally:
+        srv.close()
+
+
+def test_issue_5_missing_vectors_are_fetched_on_subsequent_refresh(tmp_path: Path) -> None:
+    srv = _MockRegistryServer()
+    try:
+        # Case A: first run where vector download fails with 503
+        cache_a = tmp_path / "vec-fail"
+        srv.cur, srv.fail = "new", ("/v.bin", 503)
+        ix1 = RegistryIndex(base_url=srv.base_url, cache_dir=cache_a)
+        ix1.refresh()
+        assert [e["name"] for e in ix1.entries] == ["a.b/new"]
+        assert ix1._vectors is None
+
+        srv.fail = None
+        ix2 = RegistryIndex(base_url=srv.base_url, cache_dir=cache_a)
+        ix2.refresh()
+        assert ix2._vectors is not None
+
+        # Case B: first run with use_vectors=False, then default use_vectors=True
+        cache_b = tmp_path / "vec-later"
+        ix3 = RegistryIndex(base_url=srv.base_url, cache_dir=cache_b, use_vectors=False)
+        ix3.refresh()
+        assert ix3._vectors is None
+
+        ix4 = RegistryIndex(base_url=srv.base_url, cache_dir=cache_b, use_vectors=True)
+        ix4.refresh()
+        assert ix4._vectors is not None
+
+        # Case C: update to new snapshot of same entry count where vector download fails
+        # must discard stale old vectors and re-fetch vectors on the next refresh
+        cache_c = tmp_path / "vec-stale"
+        srv.cur, srv.fail = "old", None
+        RegistryIndex(base_url=srv.base_url, cache_dir=cache_c).refresh()
+        srv.cur, srv.fail = "new", ("/v.bin", 503)
+        ix5 = RegistryIndex(base_url=srv.base_url, cache_dir=cache_c)
+        ix5.refresh()
+        assert [e["name"] for e in ix5.entries] == ["a.b/new"]
+        assert ix5._vectors is None
+
+        srv.fail = None
+        ix6 = RegistryIndex(base_url=srv.base_url, cache_dir=cache_c)
+        ix6.refresh()
+        assert ix6._vectors is not None
+    finally:
+        srv.close()
+
+
+def test_issue_13_embedding_model_failure_falls_back_to_keyword_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    calls = 0
+
+    class BrokenStaticModel:
+        @staticmethod
+        def from_pretrained(model_id: str) -> Any:
+            nonlocal calls
+            calls += 1
+            raise ConnectionError(f"cannot reach Hugging Face for {model_id}")
+
+    fake_mod = type(sys)("model2vec")
+    fake_mod.StaticModel = BrokenStaticModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "model2vec", fake_mod)
+
+    ix = RegistryIndex(cache_dir=tempfile.mkdtemp())
+    ix.entries = [
+        {
+            "name": "a.b/mail",
+            "shortName": "mail",
+            "namespace": "a.b",
+            "publisher": "b",
+            "quality": 0.0,
+            "updatedAt": "",
+        }
+    ]
+    ix._build_lookup()
+    ix._vectors = np.zeros((1, 256), dtype=np.int8)
+
+    with caplog.at_level(logging.WARNING):
+        res1 = ix.search("mail")
+        res2 = ix.search("mail")
+
+    assert [e["name"] for e in res1] == ["a.b/mail"]
+    assert [e["name"] for e in res2] == ["a.b/mail"]
+    assert calls == 1  # must not retry download on every search
+    assert any("Failed to load embedding model" in r.message for r in caplog.records)
+
+
+def test_issue_13_encode_error_falls_back_to_keyword() -> None:
+    class BrokenEmbedder:
+        def encode(self, texts: list[str]) -> Any:
+            raise RuntimeError("encoder exploded")
+
+    ix = RegistryIndex(embedder=BrokenEmbedder())
+    ix.entries = [
+        {
+            "name": "a.b/mail",
+            "shortName": "mail",
+            "namespace": "a.b",
+            "publisher": "b",
+            "quality": 0.0,
+            "updatedAt": "",
+        }
+    ]
+    ix._build_lookup()
+    ix._vectors = np.zeros((1, 256), dtype=np.int8)
+
+    assert [e["name"] for e in ix.search("mail")] == ["a.b/mail"]

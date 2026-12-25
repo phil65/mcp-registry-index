@@ -8,7 +8,9 @@ int8 cosine similarity + quality nudge) in <2 ms.
 from __future__ import annotations
 
 from collections import Counter
+import http.client
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -17,6 +19,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import numpy as np
+
+_log = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://phil65.github.io/mcp-registry-index"
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "mcp-registry-index"
@@ -82,11 +86,44 @@ class RegistryIndex:
         self.cache_dir = Path(cache_dir)
         self.use_vectors = use_vectors
         self._embedder = embedder
+        self._embedder_failed = False
         self.timeout = timeout
         self.entries: list[dict[str, Any]] = []
         self._vectors: np.ndarray | None = None
         self._by_name: dict[str, dict[str, Any]] = {}
         self._text: list[tuple[str, str, str, set[str]]] = []
+
+    def _has_complete_cache(self, meta_path: Path, servers_path: Path, vec_path: Path) -> bool:
+        if not (meta_path.exists() and servers_path.exists()):
+            return False
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            servers = json.loads(servers_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        entries = servers.get("entries") if isinstance(servers, dict) else None
+        if not isinstance(meta, dict) or not isinstance(entries, list):
+            return False
+        meta_built = meta.get("builtAt")
+        servers_built = servers.get("builtAt")
+        if (
+            isinstance(meta_built, str)
+            and isinstance(servers_built, str)
+            and meta_built != servers_built
+        ):
+            return False
+        if self.use_vectors:
+            vinfo = meta.get("vectors", {}).get("potion-256")
+            if isinstance(vinfo, dict):
+                dims = int(vinfo.get("dimensions", 0))
+                if dims <= 0 or not vec_path.exists():
+                    return False
+                try:
+                    if vec_path.stat().st_size != len(entries) * dims:
+                        return False
+                except OSError:
+                    return False
+        return True
 
     def refresh(self) -> None:
         """Fetch latest snapshot with If-None-Match ETag validation; falls back to cache offline."""
@@ -94,8 +131,9 @@ class RegistryIndex:
         servers_path = self.cache_dir / "servers.json"
         vec_path = self.cache_dir / "vectors-potion-256.i8.bin"
 
+        cache_ready = meta_path.exists() and servers_path.exists()
         headers = {"Accept": "application/json"}
-        if etag_path.exists() and servers_path.exists():
+        if etag_path.exists() and self._has_complete_cache(meta_path, servers_path, vec_path):
             headers["If-None-Match"] = etag_path.read_text(encoding="utf-8").strip()
 
         try:
@@ -103,20 +141,57 @@ class RegistryIndex:
             with urlopen(req, timeout=self.timeout) as resp:
                 meta_bytes = resp.read()
                 meta = json.loads(meta_bytes)
-                _atomic_write(meta_path, meta_bytes)
-                if etag := resp.headers.get("ETag"):
-                    _atomic_write(etag_path, etag.encode("utf-8"))
-                servers_file = meta.get("serversFile", "servers.json")
-                with urlopen(f"{self.base_url}/{servers_file}", timeout=self.timeout) as sresp:
-                    _atomic_write(servers_path, sresp.read())
-                if self.use_vectors and (vinfo := meta.get("vectors", {}).get("potion-256")):
+                etag = resp.headers.get("ETag")
+
+            servers_file = meta.get("serversFile", "servers.json")
+            with urlopen(f"{self.base_url}/{servers_file}", timeout=self.timeout) as sresp:
+                servers_bytes = sresp.read()
+            servers_payload = json.loads(servers_bytes)
+            entries = servers_payload.get("entries") if isinstance(servers_payload, dict) else None
+            if not isinstance(entries, list):
+                raise ValueError(f"Invalid {servers_file}: missing entries list")
+            if (
+                isinstance(meta.get("builtAt"), str)
+                and isinstance(servers_payload.get("builtAt"), str)
+                and meta["builtAt"] != servers_payload["builtAt"]
+            ):
+                raise ValueError("Snapshot builtAt mismatch between meta.json and servers.json")
+
+            vec_bytes: bytes | None = None
+            vectors_complete = True
+            vinfo = meta.get("vectors", {}).get("potion-256") if self.use_vectors else None
+            if isinstance(vinfo, dict):
+                try:
                     with urlopen(f"{self.base_url}/{vinfo['file']}", timeout=self.timeout) as vresp:
-                        _atomic_write(vec_path, vresp.read())
+                        raw_vec = vresp.read()
+                    expected = len(entries) * int(vinfo["dimensions"])
+                    if len(raw_vec) != expected:
+                        raise ValueError(
+                            f"Vector byte length mismatch: expected {expected}, got {len(raw_vec)}"
+                        )
+                    vec_bytes = raw_vec
+                except (HTTPError, URLError, http.client.HTTPException, OSError, ValueError) as exc:
+                    vectors_complete = False
+                    _log.warning(
+                        "Failed to download vectors (%s); continuing with keyword search: %s",
+                        vinfo.get("file"),
+                        exc,
+                    )
+
+            # Write payloads first, then meta.json, and ETag last only when all requested files succeeded.
+            _atomic_write(servers_path, servers_bytes)
+            if vec_bytes is not None:
+                _atomic_write(vec_path, vec_bytes)
+            else:
+                vec_path.unlink(missing_ok=True)
+            _atomic_write(meta_path, meta_bytes)
+            if etag and vectors_complete:
+                _atomic_write(etag_path, etag.encode("utf-8"))
         except HTTPError as exc:
-            if exc.code != 304 and not servers_path.exists():
+            if exc.code != 304 and not cache_ready:
                 raise
-        except URLError:
-            if not servers_path.exists():
+        except (URLError, http.client.HTTPException, OSError, ValueError):
+            if not cache_ready:
                 raise
 
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -147,15 +222,29 @@ class RegistryIndex:
         ]
 
     def _encode_query(self, query: str) -> np.ndarray | None:
-        if self._vectors is None:
+        if self._vectors is None or self._embedder_failed:
             return None
         if self._embedder is None:
             try:
                 from model2vec import StaticModel  # type: ignore[import-not-found]
             except ImportError:
+                self._embedder_failed = True
                 return None
-            self._embedder = StaticModel.from_pretrained(POTION_MODEL_ID)
-        vec = np.asarray(self._embedder.encode([query])[0], dtype=np.float32)
+            try:
+                self._embedder = StaticModel.from_pretrained(POTION_MODEL_ID)
+            except Exception as exc:
+                self._embedder_failed = True
+                _log.warning(
+                    "Failed to load embedding model %s; falling back to keyword search: %s",
+                    POTION_MODEL_ID,
+                    exc,
+                )
+                return None
+        try:
+            vec = np.asarray(self._embedder.encode([query])[0], dtype=np.float32)
+        except Exception as exc:
+            _log.warning("Failed to encode query; falling back to keyword search: %s", exc)
+            return None
         norm = float(np.linalg.norm(vec))
         return vec / norm if norm > 0 else None
 

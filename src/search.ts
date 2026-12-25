@@ -31,6 +31,17 @@ const CORE_WEIGHT = 0.7;
 
 const GENERIC_NAME_WORDS = new Set(["mcp", "server"]);
 
+/** Score of a query word at the start of another word, and inside of one. A whole word counts 1. */
+const WORD_START_SCORE = 0.8;
+const WORD_INSIDE_SCORE = 0.5;
+
+/** Words up to this length are often part of others by chance ("aws" in "laws"), so inside of one they count less. */
+const SHORT_WORD_LENGTH = 4;
+const SHORT_WORD_INSIDE_SCORE = 0.1;
+
+/** Weight of a query word in the description compared to one in the name or title. */
+const DESCRIPTION_WEIGHT = 0.3;
+
 /** Host labels in front of a vendor's domain: `com.figma.mcp` is Figma's. */
 const HOST_LABELS = new Set(["api", "app", "mcp", "server", "www"]);
 
@@ -76,20 +87,46 @@ function queryCore(term: string): string {
   return words.filter((w) => !QUERY_STOPWORDS.has(singular(w))).join(" ") || term;
 }
 
+interface QueryWord {
+  /** As typed, in lower case. */
+  word: string;
+  /** Without a simple plural; for "redis" that is "redi", so only whole words count for it. */
+  stem: string;
+}
+
 /** Tokenize a search query, stripping simple trailing plurals, deduplicating, and capping length. */
-function queryWords(query: string): string[] {
-  const raw = splitWords(query).map(singular);
-  const filtered = raw.filter((w) => !QUERY_STOPWORDS.has(w));
+function queryWords(query: string): QueryWord[] {
+  const raw = splitWords(query).map((word) => ({ word, stem: singular(word) }));
+  const filtered = raw.filter(({ stem }) => !QUERY_STOPWORDS.has(stem));
   const source = filtered.length > 0 ? filtered : raw;
-  const unique: string[] = [];
-  const seen = new Set<string>();
+  const unique = new Map<string, QueryWord>();
   for (const w of source) {
-    if (seen.has(w)) continue;
-    seen.add(w);
-    unique.push(w);
-    if (unique.length >= MAX_QUERY_WORDS) break;
+    if (!unique.has(w.stem)) unique.set(w.stem, w);
+    if (unique.size >= MAX_QUERY_WORDS) break;
   }
-  return unique;
+  return [...unique.values()];
+}
+
+/** Whether a letter or digit of a-z stands at `at`; scripts without spaces between words have no such borders. */
+function isLatin(text: string, at: number): boolean {
+  const c = text.charCodeAt(at);
+  return (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+}
+
+/** How well `text` contains a query word: 1 for the word itself, less at the start or inside of another, or 0. */
+function matchWord(text: string, { word, stem }: QueryWord): number {
+  const inside = stem.length <= SHORT_WORD_LENGTH ? SHORT_WORD_INSIDE_SCORE : WORD_INSIDE_SCORE;
+  let best = 0;
+  for (let at = text.indexOf(stem); at >= 0; at = text.indexOf(stem, at + 1)) {
+    if (isLatin(text, at - 1)) {
+      best = Math.max(best, inside);
+      continue;
+    }
+    const end = at + stem.length;
+    if (!isLatin(text, end) || (text[end] === "s" && !isLatin(text, end + 1))) return 1;
+    best = Math.max(best, text.startsWith(word, at) ? WORD_START_SCORE : inside);
+  }
+  return best;
 }
 
 function hasStdioPackage(entry: IndexedServerEntry): boolean {
@@ -281,11 +318,12 @@ export class ServerSearchIndex {
 
         let score = boost;
         for (const word of words) {
-          if (t.shortName.includes(word) || t.title.includes(word) || t.nameWords.has(word)) {
-            score += 1;
-          } else if (t.description.includes(word)) {
-            score += 0.3;
+          let match = t.nameWords.has(word.word) || t.nameWords.has(word.stem) ? 1 : matchWord(t.shortName, word);
+          if (match < 1) match = Math.max(match, matchWord(t.title, word));
+          if (match < DESCRIPTION_WEIGHT) {
+            match = Math.max(match, DESCRIPTION_WEIGHT * matchWord(t.description, word));
           }
+          score += match;
         }
         if (score > 0) {
           keyword.push({ i, score });

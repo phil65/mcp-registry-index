@@ -34,6 +34,14 @@ _MIN_SEMANTIC_SIM = 0.1
 # Weight of an exact match with the query without words like "mcp" and "server": a vendor (5) stays
 # ahead of a title that is the full query (3), and that one ahead of a short name (3 + 1).
 _CORE_WEIGHT = 0.7
+# Score of a query word at the start of another word, and inside of one. A whole word counts 1.
+_WORD_START_SCORE = 0.8
+_WORD_INSIDE_SCORE = 0.5
+# Words up to this length are often part of others by chance ("aws" in "laws"), so they count less there.
+_SHORT_WORD_LENGTH = 4
+_SHORT_WORD_INSIDE_SCORE = 0.1
+# Weight of a query word in the description compared to one in the name or title.
+_DESCRIPTION_WEIGHT = 0.3
 _GENERIC = frozenset({"mcp", "server"})
 # Host labels in front of a vendor's domain: `com.figma.mcp` is Figma's.
 _HOST_LABELS = frozenset({"api", "app", "mcp", "server", "www"})
@@ -64,10 +72,53 @@ def _query_core(term: str) -> str:
     return " ".join(w for w in term.split() if _singular(w) not in _STOPWORDS) or term
 
 
-def _query_words(query: str) -> list[str]:
-    raw = [_singular(w) for w in _words(query)]
-    source = [w for w in raw if w not in _STOPWORDS] or raw
-    return list(dict.fromkeys(source))[:_MAX_QUERY_WORDS]
+def _query_words(query: str) -> list[tuple[str, str]]:
+    """The query words as typed and without a simple plural.
+
+    For "redis" the latter is "redi", so only whole words count for it.
+    """
+    raw = [(w, _singular(w)) for w in _words(query)]
+    source = [pair for pair in raw if pair[1] not in _STOPWORDS] or raw
+    unique: dict[str, tuple[str, str]] = {}
+    for pair in source:
+        unique.setdefault(pair[1], pair)
+    return list(unique.values())[:_MAX_QUERY_WORDS]
+
+
+def _is_latin(text: str, at: int) -> bool:
+    """Whether a letter or digit of a-z is at `at`; scripts without spaces have no such borders."""
+    return 0 <= at < len(text) and ("a" <= text[at] <= "z" or "0" <= text[at] <= "9")
+
+
+def _match_word(text: str, word: str, stem: str) -> float:
+    """How well `text` contains a word: 1 for the word itself, less at the start or inside of another."""
+    at = text.find(stem)
+    if at < 0:
+        return 0.0
+    short = len(stem) <= _SHORT_WORD_LENGTH
+    inside = _SHORT_WORD_INSIDE_SCORE if short else _WORD_INSIDE_SCORE
+    best = 0.0
+    while at >= 0:
+        if _is_latin(text, at - 1):
+            best = max(best, inside)
+        else:
+            end = at + len(stem)
+            if not _is_latin(text, end) or (text[end] == "s" and not _is_latin(text, end + 1)):
+                return 1.0
+            best = max(best, _WORD_START_SCORE if text.startswith(word, at) else inside)
+        at = text.find(stem, at + 1)
+    return best
+
+
+def _word_score(t: _Text, word: str, stem: str) -> float:
+    match = (
+        1.0 if word in t.name_words or stem in t.name_words else _match_word(t.short, word, stem)
+    )
+    if match < 1.0:
+        match = max(match, _match_word(t.title, word, stem))
+    if match < _DESCRIPTION_WEIGHT:
+        match = max(match, _DESCRIPTION_WEIGHT * _match_word(t.description, word, stem))
+    return match
 
 
 def _has_stdio_package(entry: dict[str, Any]) -> bool:
@@ -336,12 +387,9 @@ class RegistryIndex:
             boost = _exact_lead(t, term)
             if core != term:
                 boost = max(boost, _CORE_WEIGHT * _exact_lead(t, core))
-            score = boost + sum(
-                1.0
-                if (w in t.short or w in t.title or w in t.name_words)
-                else (0.3 if w in t.description else 0.0)
-                for w in words
-            )
+            score = boost
+            for word, stem in words:
+                score += _word_score(t, word, stem)
             if score > 0:
                 keyword.append((score, i))
                 if boost > 0:

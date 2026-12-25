@@ -194,3 +194,41 @@ describe("finding a vendor's own server", () => {
     expect(first("mcp")).toBe("io.github.mcp/other");
   });
 });
+
+describe("query words in names, titles and descriptions", () => {
+  const packages = [{ registryType: "npm", identifier: "x", transport: { type: "stdio" } }];
+  /** The names found, in order; all entries have the same quality, which would move neighbours otherwise. */
+  const names = (query: string, ...entries: IndexedServerEntry[]) =>
+    new ServerSearchIndex(entries.map((e) => ({ ...e, quality: 1 }))).search({ query }).entries.map((e) => e.name);
+
+  test("a word counts more than the same letters inside another word", () => {
+    const laws = makeEntry({ name: "com.a/homeschool-laws", title: "Homeschool Laws", packages });
+    const groups = makeEntry({ name: "com.b/groups", title: "User groups", packages });
+    const lambda = makeEntry({ name: "com.c/functions", description: "Deploy to AWS Lambda", packages });
+    const parcels = makeEntry({ name: "com.d/parcels", description: "Track parcels of UPS and others", packages });
+    const all = [laws, groups, lambda, parcels];
+    expect(names("aws lambda", ...all)).toEqual(["com.c/functions", "com.a/homeschool-laws"]);
+    expect(names("ups", ...all)).toEqual(["com.d/parcels", "com.b/groups"]);
+  });
+
+  test("a word that only looks like a plural finds itself first", () => {
+    const redirect = makeEntry({ name: "com.a/redirects", title: "Redirect credits", packages });
+    const redis = makeEntry({ name: "com.b/cache", description: "Keys in Redis", packages });
+    expect(names("redis", redirect, redis)).toEqual(["com.b/cache", "com.a/redirects"]);
+    // Also in a namespace, and real plurals find the singular
+    const labs = makeEntry({ name: "io.github.redis-labs/mcp", packages });
+    expect(names("redis", redirect, labs)[0]).toBe("io.github.redis-labs/mcp");
+    const databricks = makeEntry({ name: "com.databricks/mcp", packages });
+    expect(names("databricks sql", databricks)).toEqual(["com.databricks/mcp"]);
+    const invoice = makeEntry({ name: "com.c/tool", title: "Invoice tool", packages });
+    expect(names("invoices", invoice)).toEqual(["com.c/tool"]);
+  });
+
+  test("compounds and scripts without spaces are still found", () => {
+    const figma = makeEntry({ name: "com.a/myfigmamcp", packages });
+    expect(names("figma", figma)).toEqual(["com.a/myfigmamcp"]);
+    const weather = makeEntry({ name: "com.b/w", title: "查询天气预报", packages });
+    const other = makeEntry({ name: "com.c/w", description: "天气", packages });
+    expect(names("天气", other, weather)).toEqual(["com.b/w", "com.c/w"]);
+  });
+});

@@ -199,99 +199,139 @@ describe("issue #8: slimServer preserves env vars, arguments, URL variables, fil
   });
 });
 
+/** Builds the index of `servers`; returns the page, its items by name and its `buildConfigSnippet`. */
+async function buildPage(servers: RegistryServerEntry[]) {
+  const outDir = await mkdtemp(path.join(tmpdir(), "mcp-reg-browser-"));
+  try {
+    await buildIndex({
+      outDir,
+      log: () => {},
+      fetchImpl: async () => Response.json({ servers, metadata: {} }),
+    });
+    const html = await readFile(path.join(outDir, "index.html"), "utf8");
+    const items = JSON.parse(await readFile(path.join(outDir, "browser.json"), "utf8")) as Record<string, unknown>[];
+    const from = html.indexOf("function buildConfigSnippet");
+    const snippetFn = new Function(
+      `${html.slice(from, html.indexOf("function openModal"))}; return buildConfigSnippet;`,
+    )() as (it: Record<string, unknown>) => string;
+    return { html, byName: new Map(items.map((it) => [String(it["n"]), it])), snippetFn };
+  } finally {
+    await rm(outDir, { recursive: true, force: true });
+  }
+}
+
 describe("issue #9 & #7: browser page snippets and verified domain flag", () => {
   test("renders usable snippets for oci, nuget, cargo, mcpb, templated headers, and marks own-domain servers as verified", async () => {
-    const outDir = await mkdtemp(path.join(tmpdir(), "mcp-reg-browser-"));
-    try {
-      const servers: RegistryServerEntry[] = [
-        makeRaw("com.example/oci", {
-          packages: [{ registryType: "oci", identifier: "ghcr.io/org/srv:v1", transport: { type: "stdio" } }],
+    const servers: RegistryServerEntry[] = [
+      makeRaw("com.example/oci", {
+        packages: [{ registryType: "oci", identifier: "ghcr.io/org/srv:v1", transport: { type: "stdio" } }],
+      }),
+      makeRaw("com.example/nuget", {
+        packages: [{ registryType: "nuget", identifier: "My.Mcp", transport: { type: "stdio" } }],
+      }),
+      makeRaw("com.example/cargo", {
+        packages: [{ registryType: "cargo", identifier: "my-mcp-cli", transport: { type: "stdio" } }],
+      }),
+      makeRaw("com.example/mcpb", {
+        packages: [{ registryType: "mcpb", identifier: "https://example.com/srv.mcpb", transport: { type: "stdio" } }],
+      }),
+      makeRaw("com.example/own-domain", {
+        remotes: [
+          {
+            type: "streamable-http",
+            url: "https://mcp.example.com/mcp",
+            headers: [{ name: "Authorization", isRequired: true, isSecret: true, value: "Bearer {api_key}" }],
+          },
+        ],
+      }),
+    ];
+
+    const { html, byName, snippetFn } = await buildPage(servers);
+
+    const ociCfg = JSON.parse(snippetFn(byName.get("com.example/oci")!)) as {
+      mcpServers: Record<string, { command: string; args: string[] }>;
+    };
+    expect(ociCfg.mcpServers["oci"]).toEqual({
+      command: "docker",
+      args: ["run", "-i", "--rm", "ghcr.io/org/srv:v1"],
+    });
+
+    const nugetCfg = JSON.parse(snippetFn(byName.get("com.example/nuget")!)) as {
+      mcpServers: Record<string, { command: string; args: string[] }>;
+    };
+    expect(nugetCfg.mcpServers["nuget"]).toEqual({
+      command: "dnx",
+      args: ["My.Mcp", "--yes"],
+    });
+
+    const cargoSnippet = snippetFn(byName.get("com.example/cargo")!);
+    expect(cargoSnippet).toContain("cargo install my-mcp-cli");
+    expect(cargoSnippet).not.toContain('"command": "cargo"');
+
+    const mcpbSnippet = snippetFn(byName.get("com.example/mcpb")!);
+    expect(mcpbSnippet).toContain("https://example.com/srv.mcpb");
+    expect(mcpbSnippet).not.toContain('"command": "mcpb"');
+
+    // Issue #7: templated header value included in browser snippet
+    const ownItem = byName.get("com.example/own-domain")!;
+    const ownCfg = JSON.parse(snippetFn(ownItem)) as {
+      mcpServers: Record<string, { headers?: Record<string, string> }>;
+    };
+    expect(ownCfg.mcpServers["own-domain"]?.headers).toEqual({
+      Authorization: "Bearer {api_key}",
+    });
+
+    // Issue #9: explicit verified domain flag even with quality === 2.0
+    expect(ownItem["q"]).toBe(2);
+    expect(ownItem["v"]).toBe(1);
+    expect(html).not.toContain("it.q < 2.5");
+    expect(html).not.toContain("it.q >= 2.5");
+  });
+
+  test("snippets of packages contain the environment variables and arguments the server needs", async () => {
+    const environmentVariables = [
+      { name: "API_KEY", isRequired: true, isSecret: true },
+      { name: "REGION", isRequired: true, default: "eu" },
+      { name: "MODE", value: "stdio" },
+      { name: "DEBUG", default: "0" },
+      { name: "CACHE_DIR", value: "{dir}", variables: { dir: { description: "Optional" } } },
+    ];
+    const packageArguments = [
+      { type: "positional", value: "mcp" },
+      { type: "named", name: "--config", isRequired: true, format: "filepath" },
+      { type: "named", name: "--root", value: "{root}", variables: { root: { isRequired: true } } },
+      { type: "named", name: "--api", value: "http://{host}/", variables: { host: { default: "localhost" } } },
+      { type: "named", name: "--local", isRequired: true, format: "boolean" },
+      { type: "positional", valueHint: "project_dir", isRequired: true },
+      { type: "named", name: "--port", format: "number", default: "80" },
+    ];
+    const env = { API_KEY: "<YOUR_API_KEY>", REGION: "eu", MODE: "stdio" };
+    const args = "mcp --config <YOUR_CONFIG> --root {root} --api http://localhost/ --local <YOUR_PROJECT_DIR>".split(
+      " ",
+    );
+    const types = ["npm", "pypi", "oci", "nuget", "cargo"];
+    const { byName, snippetFn } = await buildPage(
+      types.map((registryType) =>
+        makeRaw(`com.example/${registryType}`, {
+          packages: [{ registryType, identifier: "srv", environmentVariables, packageArguments }],
         }),
-        makeRaw("com.example/nuget", {
-          packages: [{ registryType: "nuget", identifier: "My.Mcp", transport: { type: "stdio" } }],
-        }),
-        makeRaw("com.example/cargo", {
-          packages: [{ registryType: "cargo", identifier: "my-mcp-cli", transport: { type: "stdio" } }],
-        }),
-        makeRaw("com.example/mcpb", {
-          packages: [
-            { registryType: "mcpb", identifier: "https://example.com/srv.mcpb", transport: { type: "stdio" } },
-          ],
-        }),
-        makeRaw("com.example/own-domain", {
-          remotes: [
-            {
-              type: "streamable-http",
-              url: "https://mcp.example.com/mcp",
-              headers: [{ name: "Authorization", isRequired: true, isSecret: true, value: "Bearer {api_key}" }],
-            },
-          ],
-        }),
-      ];
-
-      await buildIndex({
-        outDir,
-        log: () => {},
-        fetchImpl: async () =>
-          new Response(JSON.stringify({ servers, metadata: {} }), {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          }),
-      });
-
-      const html = await readFile(path.join(outDir, "index.html"), "utf8");
-      const browserItems = JSON.parse(await readFile(path.join(outDir, "browser.json"), "utf8")) as Record<
-        string,
-        unknown
-      >[];
-
-      const from = html.indexOf("function buildConfigSnippet");
-      const snippetFn = new Function(
-        `${html.slice(from, html.indexOf("function openModal"))}; return buildConfigSnippet;`,
-      )() as (it: Record<string, unknown>) => string;
-
-      const byName = new Map(browserItems.map((it) => [String(it["n"]), it]));
-
-      const ociCfg = JSON.parse(snippetFn(byName.get("com.example/oci")!)) as {
-        mcpServers: Record<string, { command: string; args: string[] }>;
-      };
-      expect(ociCfg.mcpServers["oci"]).toEqual({
-        command: "docker",
-        args: ["run", "-i", "--rm", "ghcr.io/org/srv:v1"],
-      });
-
-      const nugetCfg = JSON.parse(snippetFn(byName.get("com.example/nuget")!)) as {
-        mcpServers: Record<string, { command: string; args: string[] }>;
-      };
-      expect(nugetCfg.mcpServers["nuget"]).toEqual({
-        command: "dnx",
-        args: ["My.Mcp", "--yes"],
-      });
-
-      const cargoSnippet = snippetFn(byName.get("com.example/cargo")!);
-      expect(cargoSnippet).toContain("cargo install my-mcp-cli");
-      expect(cargoSnippet).not.toContain('"command": "cargo"');
-
-      const mcpbSnippet = snippetFn(byName.get("com.example/mcpb")!);
-      expect(mcpbSnippet).toContain("https://example.com/srv.mcpb");
-      expect(mcpbSnippet).not.toContain('"command": "mcpb"');
-
-      // Issue #7: templated header value included in browser snippet
-      const ownItem = byName.get("com.example/own-domain")!;
-      const ownCfg = JSON.parse(snippetFn(ownItem)) as {
-        mcpServers: Record<string, { headers?: Record<string, string> }>;
-      };
-      expect(ownCfg.mcpServers["own-domain"]?.headers).toEqual({
-        Authorization: "Bearer {api_key}",
-      });
-
-      // Issue #9: explicit verified domain flag even with quality === 2.0
-      expect(ownItem["q"]).toBe(2);
-      expect(ownItem["v"]).toBe(1);
-      expect(html).not.toContain("it.q < 2.5");
-      expect(html).not.toContain("it.q >= 2.5");
-    } finally {
-      await rm(outDir, { recursive: true, force: true });
-    }
+      ),
+    );
+    const config = (type: string) =>
+      (JSON.parse(snippetFn(byName.get(`com.example/${type}`)!)) as { mcpServers: unknown }).mcpServers;
+    expect(config("npm")).toEqual({ npm: { command: "npx", args: ["-y", "srv", ...args], env } });
+    expect(config("pypi")).toEqual({ pypi: { command: "uvx", args: ["srv", ...args], env } });
+    const passed = ["-e", "API_KEY", "-e", "REGION", "-e", "MODE"];
+    expect(config("oci")).toEqual({
+      oci: { command: "docker", args: ["run", "-i", "--rm", ...passed, "srv", ...args], env },
+    });
+    expect(config("nuget")).toEqual({ nuget: { command: "dnx", args: ["srv", "--yes", "--", ...args], env } });
+    expect(snippetFn(byName.get("com.example/cargo")!).split("\n").slice(1)).toEqual([
+      "cargo install srv",
+      `# Arguments: ${args.join(" ")}`,
+      "# Environment: API_KEY=<YOUR_API_KEY>",
+      "# Environment: REGION=eu",
+      "# Environment: MODE=stdio",
+    ]);
   });
 });

@@ -7,7 +7,9 @@ import {
   DEFAULT_BULK_PUBLISHER_LIMIT,
   getConnectableRemotes,
   getEmbedText,
+  getRemoteHeaderTemplate,
   getServerIcon,
+  isOwnHosted,
   normalizeVector,
   quantizeNormalizedInt8,
   remoteRequiredHeaders,
@@ -158,6 +160,9 @@ export interface CrawlResult {
   skippedMalformed: number;
   entries: IndexedServerEntry[];
   bulkRemoved: number;
+  bulkPublisherRemoved: number;
+  bulkHostRemoved: number;
+  bulkHostRemovals: Record<string, number>;
 }
 
 /** Crawl the full official MCP Registry, normalize entries, deduplicate, and remove bulk publishers. */
@@ -216,7 +221,8 @@ export async function crawlRegistry(
 
   const candidates = [...byName.values()];
   const afterNs = withoutBulkPublishers(candidates, options.bulkLimit ?? DEFAULT_BULK_PUBLISHER_LIMIT);
-  const entries = withoutBulkRemoteHosts(afterNs, DEFAULT_BULK_HOST_LIMIT);
+  const removedHostMap = new Map<string, number>();
+  const entries = withoutBulkRemoteHosts(afterNs, DEFAULT_BULK_HOST_LIMIT, removedHostMap);
   entries.sort(
     (a, b) => b.quality - a.quality || b.updatedAt.localeCompare(a.updatedAt) || a.name.localeCompare(b.name),
   );
@@ -227,6 +233,9 @@ export async function crawlRegistry(
     skippedMalformed,
     entries,
     bulkRemoved: candidates.length - entries.length,
+    bulkPublisherRemoved: candidates.length - afterNs.length,
+    bulkHostRemoved: afterNs.length - entries.length,
+    bulkHostRemovals: Object.fromEntries([...removedHostMap.entries()].sort((a, b) => b[1] - a[1])),
   };
 }
 
@@ -371,9 +380,11 @@ interface BrowserServerItem {
   /** Package registry types */
   pt?: string[];
   /** Connectable remotes */
-  r?: { t: string; u: string; h?: string[] }[];
+  r?: { t: string; u: string; h?: Record<string, string> }[];
   /** Stdio/installable packages */
   k?: { t: string; id: string }[];
+  /** 1 when hosted on the publisher's own verified reverse-DNS domain */
+  v?: 1;
   /** HTTPS icon URL */
   i?: string;
   /** Repository URL */
@@ -403,10 +414,14 @@ function toBrowserItem(entry: IndexedServerEntry): BrowserServerItem {
   if (remotes.length > 0) {
     item.r = remotes.slice(0, 2).map((rem) => {
       const req = remoteRequiredHeaders(rem);
-      return { t: rem.type, u: rem.url, ...(req.length > 0 ? { h: req } : {}) };
+      if (req.length === 0) return { t: rem.type, u: rem.url };
+      const templates = getRemoteHeaderTemplate(rem);
+      const headers = Object.fromEntries(req.map((name) => [name, templates[name] ?? ""]));
+      return { t: rem.type, u: rem.url, h: headers };
     });
   }
   if (pkgs.length > 0) item.k = pkgs;
+  if (isOwnHosted(entry.server, entry.namespace)) item.v = 1;
   if (icon) item.i = icon;
   if (entry.server.repository?.url) item.repo = entry.server.repository.url;
   if (entry.server.websiteUrl) item.web = entry.server.websiteUrl;
@@ -768,7 +783,7 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
         const it = items[i];
         if (activeFilter === "remote" && !(it.rt && it.rt.length)) continue;
         if (activeFilter === "stdio" && !(it.pt && it.pt.length)) continue;
-        if (activeFilter === "verified" && it.q < 2.5) continue;
+        if (activeFilter === "verified" && !it.v) continue;
 
         if (!q) {
           matches.push({ it, score: it.q });
@@ -863,7 +878,7 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
 
         const badges = document.createElement("div");
         badges.className = "badges";
-        if (it.q >= 2.5) {
+        if (it.v) {
           const b = document.createElement("span");
           b.className = "tag verified";
           b.textContent = "verified";
@@ -898,15 +913,38 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
       if (it.r && it.r.length > 0) {
         const rem = it.r[0];
         const cfg = { type: rem.t, url: rem.u };
-        if (rem.h && rem.h.length > 0) {
-          cfg.headers = Object.fromEntries(rem.h.map((h) => [h, "<YOUR_" + h.toUpperCase().replace(/[^A-Z0-9]+/g, "_") + ">"]));
+        if (rem.h) {
+          const entries = Array.isArray(rem.h) ? rem.h.map((h) => [h, ""]) : Object.entries(rem.h);
+          if (entries.length > 0) {
+            cfg.headers = Object.fromEntries(
+              entries.map(([name, tpl]) => [name, tpl || "<YOUR_" + name.toUpperCase().replace(/[^A-Z0-9]+/g, "_") + ">"]),
+            );
+          }
         }
         return JSON.stringify({ mcpServers: { [key]: cfg } }, null, 2);
       }
       if (it.k && it.k.length > 0) {
         const p = it.k[0];
-        const cmd = p.t === "pypi" ? { command: "uvx", args: [p.id] } : p.t === "npm" ? { command: "npx", args: ["-y", p.id] } : { command: p.t, args: [p.id] };
-        return JSON.stringify({ mcpServers: { [key]: cmd } }, null, 2);
+        const t = (p.t || "").toLowerCase();
+        if (t === "pypi") {
+          return JSON.stringify({ mcpServers: { [key]: { command: "uvx", args: [p.id] } } }, null, 2);
+        }
+        if (t === "npm") {
+          return JSON.stringify({ mcpServers: { [key]: { command: "npx", args: ["-y", p.id] } } }, null, 2);
+        }
+        if (t === "oci") {
+          return JSON.stringify({ mcpServers: { [key]: { command: "docker", args: ["run", "-i", "--rm", p.id] } } }, null, 2);
+        }
+        if (t === "nuget") {
+          return JSON.stringify({ mcpServers: { [key]: { command: "dnx", args: [p.id, "--yes"] } } }, null, 2);
+        }
+        if (t === "cargo") {
+          return "# Install with Cargo, then run the installed binary:\\ncargo install " + p.id;
+        }
+        if (t === "mcpb") {
+          return "# Download and open in an MCPB-compatible client:\\n" + p.id;
+        }
+        return "# Package (" + (p.t || "unknown") + "):\\n" + p.id;
       }
       return JSON.stringify({ name: it.n }, null, 2);
     }
@@ -956,19 +994,21 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
         links.appendChild(a);
       }
 
+      const snippet = buildConfigSnippet(it);
+      const isJsonSnippet = snippet.startsWith("{");
       const cfgTitle = document.createElement("div");
       cfgTitle.className = "modal-section-title";
       const cfgLabel = document.createElement("span");
-      cfgLabel.textContent = "MCP Client Config Snippet";
+      cfgLabel.textContent = isJsonSnippet ? "MCP Client Config Snippet" : "Install Instructions";
       const copyBtn = document.createElement("button");
       copyBtn.className = "btn";
-      copyBtn.textContent = "Copy JSON";
-      const snippet = buildConfigSnippet(it);
+      const copyIdleLabel = isJsonSnippet ? "Copy JSON" : "Copy";
+      copyBtn.textContent = copyIdleLabel;
       copyBtn.addEventListener("click", async () => {
         try {
           await navigator.clipboard?.writeText(snippet);
           copyBtn.textContent = "Copied!";
-          setTimeout(() => (copyBtn.textContent = "Copy JSON"), 1200);
+          setTimeout(() => (copyBtn.textContent = copyIdleLabel), 1200);
         } catch {}
       });
       cfgTitle.append(cfgLabel, copyBtn);
@@ -1155,8 +1195,11 @@ export async function buildIndex(options: BuildIndexOptions): Promise<BuildIndex
     log,
   });
 
+  const hostDetail = Object.entries(crawl.bulkHostRemovals)
+    .map(([host, count]) => `${host}: ${count}`)
+    .join(", ");
   log(
-    `Crawled ${crawl.pages} pages: ${crawl.entries.length} servers (${crawl.bulkRemoved} bulk-publisher entries removed, ${crawl.skippedMalformed} malformed skipped)`,
+    `Crawled ${crawl.pages} pages: ${crawl.entries.length} servers (${crawl.bulkPublisherRemoved} bulk-publisher entries removed, ${crawl.bulkHostRemoved} bulk-host entries removed${hostDetail ? ` [${hostDetail}]` : ""}, ${crawl.skippedMalformed} malformed skipped)`,
   );
 
   const builtAt = new Date().toISOString();

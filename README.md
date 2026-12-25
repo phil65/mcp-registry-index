@@ -2,7 +2,7 @@
 
 Zero-runtime-dependency TypeScript client, Python drop-in client, and daily GitHub Pages index for the [official MCP Registry](https://registry.modelcontextprotocol.io).
 
-The official MCP Registry lists servers alphabetically and matches names by substring only (`"github"` matches every `io.github.<user>/*` server) and includes bulk-generated wrapper farms. **mcp-registry-index** crawls the registry daily, removes bulk publishers (>50 entries per namespace), scores metadata quality, precomputes compact `int8` semantic embeddings, and serves a static CDN snapshot with `ETag` conditional caching.
+The official MCP Registry lists servers alphabetically and matches names by substring only (`"github"` matches every `io.github.<user>/*` server) and includes bulk-generated wrapper farms. **mcp-registry-index** crawls the registry daily, removes bulk publishers (>50 entries per namespace) and bulk multi-tenant wrapper hosts (>150 entries pointing to the same remote host, while always preserving servers hosted on the publisher's own verified reverse-DNS domain), scores metadata quality, precomputes compact `int8` semantic embeddings, and serves a static CDN snapshot with `ETag` conditional caching.
 
 - **Zero runtime dependencies** — root export works identically in browsers, Workers, Node.js (>=22), and Bun with zero `node:*` imports.
 - **Remote + stdio coverage** — indexes both remote HTTP/SSE servers (`streamable-http`, `sse`) and local package servers (`npm`, `pypi`, `oci`, `nuget`, `mcpb`, …) with clean filters (`remoteOnly`, `stdioOnly`, `transport`, `packageType`).

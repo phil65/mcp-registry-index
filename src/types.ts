@@ -1,3 +1,14 @@
+/** Input variable descriptor used inside templated headers, URLs, or env vars. */
+export interface RegistryInputVariable {
+  description?: string;
+  isRequired?: boolean;
+  isSecret?: boolean;
+  default?: string;
+  value?: string;
+  choices?: string[];
+  [key: string]: unknown;
+}
+
 /** Header definition declared by an MCP Registry remote endpoint. */
 export interface RegistryHeader {
   name: string;
@@ -6,6 +17,7 @@ export interface RegistryHeader {
   isSecret?: boolean;
   default?: string;
   value?: string;
+  variables?: Record<string, RegistryInputVariable>;
   [key: string]: unknown;
 }
 
@@ -14,6 +26,7 @@ export interface RegistryRemote {
   type: string;
   url: string;
   headers?: RegistryHeader[];
+  variables?: Record<string, RegistryInputVariable>;
   [key: string]: unknown;
 }
 
@@ -30,6 +43,7 @@ export interface RegistryPackage {
   identifier?: string;
   version?: string;
   runtimeHint?: string;
+  fileSha256?: string;
   transport?: RegistryPackageTransport;
   environmentVariables?: RegistryHeader[];
   packageArguments?: unknown[];

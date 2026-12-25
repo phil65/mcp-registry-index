@@ -1,0 +1,297 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { buildIndex } from "../scripts/build-index.js";
+import {
+  getRemoteHeaderTemplate,
+  remoteRequiredHeaders,
+  toIndexedEntry,
+  withoutBulkRemoteHosts,
+  type IndexedServerEntry,
+  type RegistryRemote,
+  type RegistryServerEntry,
+} from "../src/index.js";
+
+function makeRaw(name: string, extra: Partial<RegistryServerEntry["server"]> = {}): RegistryServerEntry {
+  return {
+    server: { name, ...extra },
+    _meta: {
+      "io.modelcontextprotocol.registry/official": {
+        status: "active",
+        isLatest: true,
+        updatedAt: "2026-06-01T00:00:00.000Z",
+      },
+    },
+  };
+}
+
+describe("issue #1: withoutBulkRemoteHosts keeps host owner's own server", () => {
+  test("preserves verified domain owner while removing wrapper entries on bulk host", () => {
+    const entries: IndexedServerEntry[] = [];
+    const owner = toIndexedEntry(
+      makeRaw("com.apify/apify-mcp-server", {
+        remotes: [{ type: "streamable-http", url: "https://mcp.apify.com/" }],
+      }),
+    )!;
+    entries.push(owner);
+
+    for (let i = 0; i < 5; i++) {
+      entries.push(
+        toIndexedEntry(
+          makeRaw(`io.github.user${i}/actor-${i}`, {
+            remotes: [{ type: "streamable-http", url: "https://mcp.apify.com/" }],
+          }),
+        )!,
+      );
+    }
+
+    const removedHosts = new Map<string, number>();
+    const kept = withoutBulkRemoteHosts(entries, 3, removedHosts);
+    expect(kept.map((e) => e.name)).toEqual(["com.apify/apify-mcp-server"]);
+    expect(removedHosts.get("mcp.apify.com")).toBe(5);
+  });
+
+  test("buildIndex logs removed bulk-host counts separately from bulk publishers", async () => {
+    const outDir = await mkdtemp(path.join(tmpdir(), "mcp-reg-bulk-host-"));
+    const logs: string[] = [];
+    try {
+      const servers: RegistryServerEntry[] = [
+        makeRaw("com.apify/apify-mcp-server", {
+          remotes: [{ type: "streamable-http", url: "https://mcp.apify.com/" }],
+        }),
+      ];
+      for (let i = 0; i < 155; i++) {
+        servers.push(
+          makeRaw(`io.github.u${i}/wrap-${i}`, {
+            remotes: [{ type: "streamable-http", url: "https://mcp.apify.com/" }],
+          }),
+        );
+      }
+      const res = await buildIndex({
+        outDir,
+        log: (msg) => logs.push(msg),
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ servers, metadata: {} }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      });
+      expect(res.meta.serverCount).toBe(1);
+      expect(logs.some((l) => l.includes("mcp.apify.com"))).toBe(true);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("issue #7: remoteRequiredHeaders handles template placeholders", () => {
+  test("treats required headers with unresolved {placeholders} as required", () => {
+    const remote: RegistryRemote = {
+      type: "streamable-http",
+      url: "https://example.com/mcp",
+      headers: [
+        { name: "Authorization", isRequired: true, isSecret: true, value: "Bearer {api_key}" },
+        {
+          name: "X-Defaulted-Template",
+          isRequired: true,
+          value: "Bearer {token}",
+          variables: { token: { default: "demo-token" } },
+        },
+        {
+          name: "X-Partial-Template",
+          isRequired: true,
+          default: "{scheme} {secret}",
+          variables: {
+            scheme: { default: "Token" },
+            secret: { isSecret: true },
+          },
+        },
+        { name: "X-Fixed", isRequired: true, value: "1" },
+        { name: "X-Optional-Template", isRequired: false, value: "Bearer {opt_key}" },
+      ],
+    };
+
+    expect(remoteRequiredHeaders(remote)).toEqual(["Authorization", "X-Partial-Template"]);
+    expect(getRemoteHeaderTemplate(remote)["Authorization"]).toBe("Bearer {api_key}");
+  });
+
+  test("slimServer preserves variables on remote headers", () => {
+    const entry = toIndexedEntry(
+      makeRaw("com.example/auth", {
+        remotes: [
+          {
+            type: "streamable-http",
+            url: "https://example.com/mcp",
+            headers: [
+              {
+                name: "Authorization",
+                isRequired: true,
+                isSecret: true,
+                value: "Bearer {api_key}",
+                variables: {
+                  api_key: { description: "Your API key", isSecret: true, isRequired: true },
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    )!;
+    expect(entry.server.remotes?.[0]?.headers?.[0]?.variables).toEqual({
+      api_key: { description: "Your API key", isSecret: true, isRequired: true },
+    });
+  });
+});
+
+describe("issue #8: slimServer preserves env vars, arguments, URL variables, fileSha256, transport.url, and all packages", () => {
+  test("keeps all required installation and connection metadata", () => {
+    const raw = makeRaw("com.example/full", {
+      remotes: [
+        {
+          type: "streamable-http",
+          url: "https://{tenant}.example.com/mcp",
+          variables: {
+            tenant: { description: "Tenant slug", isRequired: true },
+          },
+        },
+      ],
+      packages: [
+        {
+          registryType: "npm",
+          identifier: "@example/mcp",
+          transport: { type: "streamable-http", url: "http://localhost:3000/mcp" },
+          environmentVariables: [
+            { name: "API_KEY", isRequired: true, isSecret: true },
+            { name: "REGION", default: "us-east-1" },
+          ],
+          packageArguments: [{ type: "positional", value: "serve" }],
+          runtimeArguments: [{ type: "named", name: "--experimental-sqlite" }],
+        },
+        {
+          registryType: "mcpb",
+          identifier: "https://example.com/x.mcpb",
+          fileSha256: "d66e1234567890abcdef",
+          transport: { type: "stdio" },
+        },
+        { registryType: "pypi", identifier: "ex-3", transport: { type: "stdio" } },
+        { registryType: "oci", identifier: "ghcr.io/ex/4", transport: { type: "stdio" } },
+        { registryType: "nuget", identifier: "Ex.Five", transport: { type: "stdio" } },
+      ],
+    });
+
+    const entry = toIndexedEntry(raw)!;
+    expect(entry.server.remotes?.[0]?.variables).toEqual({
+      tenant: { description: "Tenant slug", isRequired: true },
+    });
+    expect(entry.server.packages).toHaveLength(5);
+    expect(entry.server.packages?.[0]?.transport).toEqual({
+      type: "streamable-http",
+      url: "http://localhost:3000/mcp",
+    });
+    expect(entry.server.packages?.[0]?.environmentVariables).toEqual([
+      { name: "API_KEY", isRequired: true, isSecret: true },
+      { name: "REGION", default: "us-east-1" },
+    ]);
+    expect(entry.server.packages?.[0]?.packageArguments).toEqual([{ type: "positional", value: "serve" }]);
+    expect(entry.server.packages?.[0]?.runtimeArguments).toEqual([{ type: "named", name: "--experimental-sqlite" }]);
+    expect(entry.server.packages?.[1]?.fileSha256).toBe("d66e1234567890abcdef");
+  });
+});
+
+describe("issue #9 & #7: browser page snippets and verified domain flag", () => {
+  test("renders usable snippets for oci, nuget, cargo, mcpb, templated headers, and marks own-domain servers as verified", async () => {
+    const outDir = await mkdtemp(path.join(tmpdir(), "mcp-reg-browser-"));
+    try {
+      const servers: RegistryServerEntry[] = [
+        makeRaw("com.example/oci", {
+          packages: [{ registryType: "oci", identifier: "ghcr.io/org/srv:v1", transport: { type: "stdio" } }],
+        }),
+        makeRaw("com.example/nuget", {
+          packages: [{ registryType: "nuget", identifier: "My.Mcp", transport: { type: "stdio" } }],
+        }),
+        makeRaw("com.example/cargo", {
+          packages: [{ registryType: "cargo", identifier: "my-mcp-cli", transport: { type: "stdio" } }],
+        }),
+        makeRaw("com.example/mcpb", {
+          packages: [
+            { registryType: "mcpb", identifier: "https://example.com/srv.mcpb", transport: { type: "stdio" } },
+          ],
+        }),
+        makeRaw("com.example/own-domain", {
+          remotes: [
+            {
+              type: "streamable-http",
+              url: "https://mcp.example.com/mcp",
+              headers: [{ name: "Authorization", isRequired: true, isSecret: true, value: "Bearer {api_key}" }],
+            },
+          ],
+        }),
+      ];
+
+      await buildIndex({
+        outDir,
+        log: () => {},
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ servers, metadata: {} }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      });
+
+      const html = await readFile(path.join(outDir, "index.html"), "utf8");
+      const browserItems = JSON.parse(await readFile(path.join(outDir, "browser.json"), "utf8")) as Record<
+        string,
+        unknown
+      >[];
+
+      const from = html.indexOf("function buildConfigSnippet");
+      const snippetFn = new Function(
+        `${html.slice(from, html.indexOf("function openModal"))}; return buildConfigSnippet;`,
+      )() as (it: Record<string, unknown>) => string;
+
+      const byName = new Map(browserItems.map((it) => [String(it["n"]), it]));
+
+      const ociCfg = JSON.parse(snippetFn(byName.get("com.example/oci")!)) as {
+        mcpServers: Record<string, { command: string; args: string[] }>;
+      };
+      expect(ociCfg.mcpServers["oci"]).toEqual({
+        command: "docker",
+        args: ["run", "-i", "--rm", "ghcr.io/org/srv:v1"],
+      });
+
+      const nugetCfg = JSON.parse(snippetFn(byName.get("com.example/nuget")!)) as {
+        mcpServers: Record<string, { command: string; args: string[] }>;
+      };
+      expect(nugetCfg.mcpServers["nuget"]).toEqual({
+        command: "dnx",
+        args: ["My.Mcp", "--yes"],
+      });
+
+      const cargoSnippet = snippetFn(byName.get("com.example/cargo")!);
+      expect(cargoSnippet).toContain("cargo install my-mcp-cli");
+      expect(cargoSnippet).not.toContain('"command": "cargo"');
+
+      const mcpbSnippet = snippetFn(byName.get("com.example/mcpb")!);
+      expect(mcpbSnippet).toContain("https://example.com/srv.mcpb");
+      expect(mcpbSnippet).not.toContain('"command": "mcpb"');
+
+      // Issue #7: templated header value included in browser snippet
+      const ownItem = byName.get("com.example/own-domain")!;
+      const ownCfg = JSON.parse(snippetFn(ownItem)) as {
+        mcpServers: Record<string, { headers?: Record<string, string> }>;
+      };
+      expect(ownCfg.mcpServers["own-domain"]?.headers).toEqual({
+        Authorization: "Bearer {api_key}",
+      });
+
+      // Issue #9: explicit verified domain flag even with quality === 2.0
+      expect(ownItem["q"]).toBe(2);
+      expect(ownItem["v"]).toBe(1);
+      expect(html).not.toContain("it.q < 2.5");
+      expect(html).not.toContain("it.q >= 2.5");
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+});

@@ -1,4 +1,11 @@
-import type { IndexedServerEntry, RegistryRemote, RegistryServer, RegistryServerEntry } from "./types.js";
+import type {
+  IndexedServerEntry,
+  RegistryHeader,
+  RegistryInputVariable,
+  RegistryRemote,
+  RegistryServer,
+  RegistryServerEntry,
+} from "./types.js";
 
 /** Remote transports MCP clients can connect to directly over HTTP(S). */
 export const SUPPORTED_REMOTE_TYPES: ReadonlySet<string> = new Set(["streamable-http", "sse"]);
@@ -54,10 +61,31 @@ export function getRemoteHeaderTemplate(remote: RegistryRemote): Record<string, 
   );
 }
 
-/** Headers a remote requires from the user (required with neither fixed value nor default). */
+const TEMPLATE_VAR_RE = /\{([^{}]+)\}/g;
+
+function hasUnresolvedTemplate(value: string, variables?: Record<string, RegistryInputVariable>): boolean {
+  for (const match of value.matchAll(TEMPLATE_VAR_RE)) {
+    const varName = match[1]!;
+    const def = variables?.[varName];
+    if (!def?.value && !def?.default) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Headers a remote requires from the user (required with neither a complete fixed
+ * value nor a complete default — including values with unresolved `{var}` placeholders).
+ */
 export function remoteRequiredHeaders(remote: RegistryRemote): string[] {
   return (remote.headers ?? [])
-    .filter((header) => header.isRequired && !header.value && !header.default)
+    .filter((header) => {
+      if (!header.isRequired) return false;
+      const prefilled = header.value ?? header.default;
+      if (!prefilled) return true;
+      return hasUnresolvedTemplate(prefilled, header.variables);
+    })
     .map((header) => header.name);
 }
 
@@ -91,6 +119,24 @@ export function getPackageTypes(server: RegistryServer): string[] {
 }
 
 /**
+ * True when the server exposes a connectable remote hosted on its verified
+ * reverse-DNS namespace domain (excluding `io.github.*`).
+ */
+export function isOwnHosted(server: RegistryServer, namespace: string): boolean {
+  const domain =
+    namespace.startsWith("io.github.") || !namespace.includes(".")
+      ? null
+      : namespace.split(".").reverse().join(".").toLowerCase();
+  if (!domain) return false;
+
+  const hosts = getConnectableRemotes(server)
+    .map((remote) => hostOf(remote.url))
+    .filter(Boolean);
+
+  return hosts.some((h) => h === domain || h.endsWith(`.${domain}`));
+}
+
+/**
  * Heuristic quality score from metadata available in the official MCP Registry
  * (which does not publish download counts or ratings):
  * - Verified own-domain hosting: +2
@@ -104,13 +150,7 @@ export function qualityOf(server: RegistryServer, namespace: string): number {
     .map((remote) => hostOf(remote.url))
     .filter(Boolean);
 
-  // A reverse-DNS namespace other than io.github.* represents a domain verified by the publisher.
-  const domain =
-    namespace.startsWith("io.github.") || !namespace.includes(".")
-      ? null
-      : namespace.split(".").reverse().join(".").toLowerCase();
-
-  const ownHosted = !!domain && hosts.some((h) => h === domain || h.endsWith(`.${domain}`));
+  const ownHosted = isOwnHosted(server, namespace);
   const freeHosted = hosts.some((h) => FREE_HOSTS.some((f) => h === f || h.endsWith(`.${f}`)));
 
   return (
@@ -136,6 +176,40 @@ export function getEmbedText(entry: {
     .slice(0, 2000);
 }
 
+function slimVariables(
+  vars: Record<string, RegistryInputVariable> | undefined,
+): Record<string, RegistryInputVariable> | undefined {
+  if (!vars || typeof vars !== "object") return undefined;
+  const out: Record<string, RegistryInputVariable> = {};
+  let hasAny = false;
+  for (const [key, v] of Object.entries(vars)) {
+    if (!v || typeof v !== "object") continue;
+    const item: RegistryInputVariable = {
+      ...(v.description ? { description: v.description } : {}),
+      ...(v.isRequired ? { isRequired: true } : {}),
+      ...(v.isSecret ? { isSecret: true } : {}),
+      ...(v.default !== undefined ? { default: v.default } : {}),
+      ...(v.value !== undefined ? { value: v.value } : {}),
+      ...(Array.isArray(v.choices) && v.choices.length > 0 ? { choices: v.choices } : {}),
+    };
+    out[key] = item;
+    hasAny = true;
+  }
+  return hasAny ? out : undefined;
+}
+
+function slimHeader(h: RegistryHeader): RegistryHeader {
+  const variables = slimVariables(h.variables);
+  return {
+    name: h.name,
+    ...(h.isRequired ? { isRequired: true } : {}),
+    ...(h.isSecret ? { isSecret: true } : {}),
+    ...(h.default !== undefined ? { default: h.default } : {}),
+    ...(h.value !== undefined ? { value: h.value } : {}),
+    ...(variables ? { variables } : {}),
+  };
+}
+
 /** Strips redundant schema/metadata bloat from raw registry server records to keep `servers.json` compact. */
 function slimServer(raw: RegistryServer): RegistryServer {
   const out: RegistryServer = { name: raw.name };
@@ -158,30 +232,44 @@ function slimServer(raw: RegistryServer): RegistryServer {
   }
   const remotes = getConnectableRemotes(raw);
   if (remotes.length > 0) {
-    out.remotes = remotes.map((r) => ({
-      type: r.type,
-      url: r.url,
-      ...(Array.isArray(r.headers) && r.headers.length > 0
-        ? {
-            headers: r.headers.map((h) => ({
-              name: h.name,
-              ...(h.isRequired ? { isRequired: true } : {}),
-              ...(h.isSecret ? { isSecret: true } : {}),
-              ...(h.default !== undefined ? { default: h.default } : {}),
-              ...(h.value !== undefined ? { value: h.value } : {}),
-            })),
-          }
-        : {}),
-    }));
+    out.remotes = remotes.map((r) => {
+      const variables = slimVariables(r.variables);
+      return {
+        type: r.type,
+        url: r.url,
+        ...(Array.isArray(r.headers) && r.headers.length > 0 ? { headers: r.headers.map(slimHeader) } : {}),
+        ...(variables ? { variables } : {}),
+      };
+    });
   }
   if (Array.isArray(raw.packages) && raw.packages.length > 0) {
-    out.packages = raw.packages.slice(0, 4).map((p) => ({
-      ...(p.registryType ? { registryType: p.registryType } : {}),
-      ...(p.identifier ? { identifier: p.identifier } : {}),
-      ...(p.version ? { version: p.version } : {}),
-      ...(p.runtimeHint ? { runtimeHint: p.runtimeHint } : {}),
-      ...(p.transport?.type ? { transport: { type: p.transport.type } } : {}),
-    }));
+    out.packages = raw.packages.map((p) => {
+      const hasTransport = Boolean(p.transport?.type || p.transport?.url);
+      return {
+        ...(p.registryType ? { registryType: p.registryType } : {}),
+        ...(p.identifier ? { identifier: p.identifier } : {}),
+        ...(p.version ? { version: p.version } : {}),
+        ...(p.runtimeHint ? { runtimeHint: p.runtimeHint } : {}),
+        ...(p.fileSha256 ? { fileSha256: p.fileSha256 } : {}),
+        ...(hasTransport
+          ? {
+              transport: {
+                ...(p.transport?.type ? { type: p.transport.type } : {}),
+                ...(p.transport?.url ? { url: p.transport.url } : {}),
+              },
+            }
+          : {}),
+        ...(Array.isArray(p.environmentVariables) && p.environmentVariables.length > 0
+          ? { environmentVariables: p.environmentVariables.map(slimHeader) }
+          : {}),
+        ...(Array.isArray(p.packageArguments) && p.packageArguments.length > 0
+          ? { packageArguments: p.packageArguments }
+          : {}),
+        ...(Array.isArray(p.runtimeArguments) && p.runtimeArguments.length > 0
+          ? { runtimeArguments: p.runtimeArguments }
+          : {}),
+      };
+    });
   }
   return out;
 }
@@ -250,13 +338,22 @@ export function withoutBulkPublishers<T extends { namespace: string }>(
   return entries.filter((entry) => (perNamespace.get(entry.namespace) ?? 0) <= limit);
 }
 
+function namespaceOf(entry: { namespace?: string; server: RegistryServer }): string {
+  if (typeof entry.namespace === "string" && entry.namespace) return entry.namespace;
+  const name = entry.server.name ?? "";
+  const slash = name.indexOf("/");
+  return slash === -1 ? name : name.slice(0, slash);
+}
+
 /**
  * Remove entries pointing to multi-tenant wrapper hosts referenced by more than `limit`
  * distinct entries (e.g. auto-generated actor/API proxy farms across many `io.github.*` namespaces).
+ * Always preserves entries hosted on their own verified reverse-DNS namespace domain.
  */
-export function withoutBulkRemoteHosts<T extends { server: RegistryServer }>(
+export function withoutBulkRemoteHosts<T extends { server: RegistryServer; namespace?: string }>(
   entries: readonly T[],
   limit = DEFAULT_BULK_HOST_LIMIT,
+  removedByHost?: Map<string, number>,
 ): T[] {
   const perHost = new Map<string, number>();
   for (const entry of entries) {
@@ -272,9 +369,17 @@ export function withoutBulkRemoteHosts<T extends { server: RegistryServer }>(
   return entries.filter((entry) => {
     const remotes = getConnectableRemotes(entry.server);
     if (remotes.length === 0) return true;
-    return !remotes.every((r) => {
+    if (isOwnHosted(entry.server, namespaceOf(entry))) return true;
+    const isBulk = remotes.every((r) => {
       const h = hostOf(r.url);
       return h !== "" && (perHost.get(h) ?? 0) > limit;
     });
+    if (isBulk && removedByHost) {
+      const hosts = new Set(remotes.map((r) => hostOf(r.url)).filter(Boolean));
+      for (const h of hosts) {
+        removedByHost.set(h, (removedByHost.get(h) ?? 0) + 1);
+      }
+    }
+    return !isBulk;
   });
 }

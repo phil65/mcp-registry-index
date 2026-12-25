@@ -21,11 +21,29 @@ export const DEFAULT_INDEX_BASE_URL = "https://phil65.github.io/mcp-registry-ind
 /** Default staleness window before `load()` revalidates `meta.json` (24 hours). */
 export const DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
+/** Default per-request fetch timeout (15 seconds). */
+export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+
+/** Default backoff window after a failed refresh when serving a cached snapshot (5 minutes). */
+export const DEFAULT_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
+
+const SUPPORTED_INDEX_VERSION = 1;
 const CACHE_KEY_META = "meta.json";
 const CACHE_KEY_ETAG = "meta.etag";
 const CACHE_KEY_CHECKED_AT = "meta.checkedAt";
 const CACHE_KEY_SERVERS = "servers.json";
 const QUERY_EMBED_CACHE_MAX = 500;
+
+function isSupportedVersion(version: unknown): boolean {
+  return version === undefined || version === SUPPORTED_INDEX_VERSION;
+}
+
+function builtAtMatches(metaBuiltAt: unknown, serversBuiltAt: unknown): boolean {
+  if (typeof metaBuiltAt === "string" && typeof serversBuiltAt === "string") {
+    return metaBuiltAt === serversBuiltAt;
+  }
+  return true;
+}
 
 function vectorCacheKey(model: VectorModelName): string {
   return `vectors-${model}.i8.bin`;
@@ -45,6 +63,8 @@ function bytesToInt8Array(bytes: Uint8Array): Int8Array {
 export function createRegistryIndex(options: RegistryIndexOptions = {}): RegistryIndexClient {
   const baseUrl = (options.baseUrl ?? DEFAULT_INDEX_BASE_URL).replace(/\/+$/, "");
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
+  const fetchTimeoutMs = options.fetchTimeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const failureBackoffMs = options.failureBackoffMs ?? DEFAULT_FAILURE_BACKOFF_MS;
   const cache: CacheAdapter | undefined = options.cache;
   const fetchImpl: FetchLike = options.fetch ?? fetch;
   const embedQueryFn = options.embedQuery;
@@ -55,10 +75,23 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
   let activeVectorModel: VectorModelName | null = null;
   let etag: string | null = null;
   let lastCheckedAt: number | null = null;
-  let hydratedFromCache = false;
+  let retryAfter = 0;
+  let hydrationPromise: Promise<boolean> | null = null;
   let inflightRefresh: Promise<RegistryIndexStatus> | null = null;
 
   const queryEmbeddings = new Map<string, Float32Array>();
+
+  function fetchWithTimeout(url: string, init: RequestInit = {}): Promise<Response> {
+    if (
+      fetchTimeoutMs > 0 &&
+      init.signal === undefined &&
+      typeof AbortSignal !== "undefined" &&
+      typeof AbortSignal.timeout === "function"
+    ) {
+      return fetchImpl(url, { ...init, signal: AbortSignal.timeout(fetchTimeoutMs) });
+    }
+    return fetchImpl(url, init);
+  }
 
   function resolveVectorModel(availableMeta: IndexMeta): { model: VectorModelName; info: VectorModelInfo } | null {
     if (requestedModel === null) return null;
@@ -94,9 +127,13 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
     };
   }
 
-  async function hydrateFromCache(): Promise<boolean> {
-    if (hydratedFromCache) return index !== null;
-    hydratedFromCache = true;
+  function needsVectors(): boolean {
+    if (!meta) return false;
+    const resolved = resolveVectorModel(meta);
+    return resolved !== null && activeVectorModel !== resolved.model;
+  }
+
+  async function doHydrateFromCache(): Promise<boolean> {
     if (!cache) return false;
 
     try {
@@ -111,6 +148,12 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
       const parsedMeta = JSON.parse(metaRaw) as IndexMeta;
       const parsedServers = JSON.parse(serversRaw) as ServersFile;
       if (!Array.isArray(parsedServers.entries)) return false;
+      if (!isSupportedVersion(parsedMeta.version) || !isSupportedVersion(parsedServers.version)) {
+        return false;
+      }
+      if (!builtAtMatches(parsedMeta.builtAt, parsedServers.builtAt)) {
+        return false;
+      }
 
       const resolved = resolveVectorModel(parsedMeta);
       let vectors: Int8Array | null = null;
@@ -139,11 +182,16 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
     }
   }
 
+  function hydrateFromCache(): Promise<boolean> {
+    hydrationPromise ??= doHydrateFromCache();
+    return hydrationPromise;
+  }
+
   async function downloadVectors(
     resolved: { model: VectorModelName; info: VectorModelInfo },
     entryCount: number,
   ): Promise<Int8Array> {
-    const res = await fetchImpl(`${baseUrl}/${resolved.info.file}`);
+    const res = await fetchWithTimeout(`${baseUrl}/${resolved.info.file}`);
     if (!res.ok) {
       throw new Error(`Failed to fetch vectors (${resolved.info.file}): ${res.status} ${res.statusText}`);
     }
@@ -155,7 +203,11 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
       );
     }
     if (cache) {
-      await cache.setBytes(vectorCacheKey(resolved.model), bytes);
+      try {
+        await cache.setBytes(vectorCacheKey(resolved.model), bytes);
+      } catch {
+        // Keep downloaded vectors in memory even if cache write fails.
+      }
     }
     return bytesToInt8Array(bytes);
   }
@@ -169,7 +221,7 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
     }
 
     try {
-      const metaRes = await fetchImpl(`${baseUrl}/meta.json`, { headers });
+      const metaRes = await fetchWithTimeout(`${baseUrl}/meta.json`, { headers });
 
       if (metaRes.status === 304 && index && meta) {
         // Check if caller requested a vector model that wasn't cached yet.
@@ -180,8 +232,13 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
           activeVectorModel = resolved.model;
         }
         lastCheckedAt = Date.now();
+        retryAfter = 0;
         if (cache) {
-          await cache.setText(CACHE_KEY_CHECKED_AT, String(lastCheckedAt));
+          try {
+            await cache.setText(CACHE_KEY_CHECKED_AT, String(lastCheckedAt));
+          } catch {
+            // Non-fatal persistence error.
+          }
         }
         return getStatus();
       }
@@ -192,11 +249,14 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
 
       const nextMetaText = await metaRes.text();
       const nextMeta = JSON.parse(nextMetaText) as IndexMeta;
-      const nextEtag = metaRes.headers.get("etag") ?? etag;
+      if (!isSupportedVersion(nextMeta.version)) {
+        throw new Error(`Unsupported index meta version: ${String(nextMeta.version)}`);
+      }
+      const nextEtag = metaRes.headers.get("etag");
       const resolved = resolveVectorModel(nextMeta);
 
       // Skip re-downloading servers.json if builtAt is identical and we already hold it.
-      if (index && meta && meta.builtAt === nextMeta.builtAt && index.size === nextMeta.serverCount) {
+      if (index && meta && meta.builtAt && meta.builtAt === nextMeta.builtAt && index.size === nextMeta.serverCount) {
         if (resolved && activeVectorModel !== resolved.model) {
           const vectors = await downloadVectors(resolved, index.size);
           index = new ServerSearchIndex(index.entries, vectors, resolved.info.dimensions);
@@ -205,18 +265,23 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
         meta = nextMeta;
         etag = nextEtag;
         lastCheckedAt = Date.now();
+        retryAfter = 0;
         if (cache) {
-          await Promise.all([
-            cache.setText(CACHE_KEY_META, nextMetaText),
-            nextEtag ? cache.setText(CACHE_KEY_ETAG, nextEtag) : Promise.resolve(),
-            cache.setText(CACHE_KEY_CHECKED_AT, String(lastCheckedAt)),
-          ]);
+          try {
+            await cache.setText(CACHE_KEY_META, nextMetaText);
+            await Promise.all([
+              nextEtag ? cache.setText(CACHE_KEY_ETAG, nextEtag) : Promise.resolve(),
+              cache.setText(CACHE_KEY_CHECKED_AT, String(lastCheckedAt)),
+            ]);
+          } catch {
+            // Non-fatal persistence error.
+          }
         }
         return getStatus();
       }
 
       const serversFile = nextMeta.serversFile || "servers.json";
-      const serversPromise = fetchImpl(`${baseUrl}/${serversFile}`, {
+      const serversPromise = fetchWithTimeout(`${baseUrl}/${serversFile}`, {
         headers: { Accept: "application/json" },
       }).then(async (res) => {
         if (!res.ok) {
@@ -226,7 +291,7 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
       });
 
       const vectorsPromise = resolved
-        ? fetchImpl(`${baseUrl}/${resolved.info.file}`).then(async (res) => {
+        ? fetchWithTimeout(`${baseUrl}/${resolved.info.file}`).then(async (res) => {
             if (!res.ok) {
               throw new Error(`Failed to fetch ${resolved.info.file}: ${res.status} ${res.statusText}`);
             }
@@ -239,6 +304,14 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
       const parsedServers = JSON.parse(serversText) as ServersFile;
       if (!Array.isArray(parsedServers.entries)) {
         throw new Error(`Invalid ${serversFile}: missing entries array`);
+      }
+      if (!isSupportedVersion(parsedServers.version)) {
+        throw new Error(`Unsupported ${serversFile} version: ${String(parsedServers.version)}`);
+      }
+      if (!builtAtMatches(nextMeta.builtAt, parsedServers.builtAt)) {
+        throw new Error(
+          `Snapshot mismatch between meta.json (${nextMeta.builtAt}) and ${serversFile} (${parsedServers.builtAt})`,
+        );
       }
 
       let vectors: Int8Array | null = null;
@@ -262,26 +335,33 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
       activeVectorModel = loadedModel;
       etag = nextEtag;
       lastCheckedAt = Date.now();
+      retryAfter = 0;
 
       if (cache) {
-        const writes: Promise<void>[] = [
-          cache.setText(CACHE_KEY_SERVERS, serversText),
-          cache.setText(CACHE_KEY_META, nextMetaText),
-          cache.setText(CACHE_KEY_CHECKED_AT, String(lastCheckedAt)),
-        ];
-        if (nextEtag) {
-          writes.push(cache.setText(CACHE_KEY_ETAG, nextEtag));
+        try {
+          // Persist payloads first, then meta.json, then ETag/checkedAt last so a
+          // partial write can never pair a new ETag with stale servers.json.
+          const payloadWrites: Promise<void>[] = [cache.setText(CACHE_KEY_SERVERS, serversText)];
+          if (loadedModel && vectorBytes) {
+            payloadWrites.push(cache.setBytes(vectorCacheKey(loadedModel), vectorBytes));
+          }
+          await Promise.all(payloadWrites);
+          await cache.setText(CACHE_KEY_META, nextMetaText);
+          const metaWrites: Promise<void>[] = [cache.setText(CACHE_KEY_CHECKED_AT, String(lastCheckedAt))];
+          if (nextEtag) {
+            metaWrites.push(cache.setText(CACHE_KEY_ETAG, nextEtag));
+          }
+          await Promise.all(metaWrites);
+        } catch {
+          // Keep the freshly downloaded snapshot in memory even if disk persistence fails.
         }
-        if (loadedModel && vectorBytes) {
-          writes.push(cache.setBytes(vectorCacheKey(loadedModel), vectorBytes));
-        }
-        await Promise.all(writes);
       }
 
       return getStatus();
     } catch (error) {
-      // Graceful fallback: keep the cached/in-memory snapshot when offline.
+      // Graceful fallback: keep the cached/in-memory snapshot when offline and back off.
       if (index) {
+        retryAfter = Date.now() + failureBackoffMs;
         return getStatus();
       }
       throw error;
@@ -298,11 +378,8 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
   }
 
   async function ensureLoaded(): Promise<ServerSearchIndex> {
-    if (index && !isStale()) {
-      return index;
-    }
     await hydrateFromCache();
-    if (index && !isStale()) {
+    if (index && ((!isStale() && !needsVectors()) || Date.now() < retryAfter)) {
       return index;
     }
     await refresh();

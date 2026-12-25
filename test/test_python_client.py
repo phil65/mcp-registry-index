@@ -159,6 +159,27 @@ def test_issue_5_missing_vectors_are_fetched_on_subsequent_refresh(tmp_path: Pat
         srv.close()
 
 
+def test_unchanged_snapshot_is_parsed_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    srv = _MockRegistryServer()
+    try:
+        RegistryIndex(base_url=srv.base_url, cache_dir=tmp_path).refresh()
+        parsed: list[int] = []
+        loads = json.loads
+
+        def counting(text: str | bytes) -> Any:
+            parsed.append(1)
+            return loads(text)
+
+        monkeypatch.setattr("mcp_registry_index.json.loads", counting)
+        ix = RegistryIndex(base_url=srv.base_url, cache_dir=tmp_path)
+        ix.refresh()
+        assert [e["name"] for e in ix.entries] == ["a.b/old"]
+        assert ix._vectors is not None
+        assert len(parsed) == 2  # meta.json and servers.json
+    finally:
+        srv.close()
+
+
 def test_issue_13_embedding_model_failure_falls_back_to_keyword_once(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -199,7 +220,7 @@ def test_issue_13_embedding_model_failure_falls_back_to_keyword_once(
     assert any("Failed to load embedding model" in r.message for r in caplog.records)
 
 
-def test_issue_13_encode_error_falls_back_to_keyword() -> None:
+def test_issue_13_encode_error_falls_back_to_keyword(caplog: pytest.LogCaptureFixture) -> None:
     class BrokenEmbedder:
         def encode(self, texts: list[str]) -> Any:
             raise RuntimeError("encoder exploded")
@@ -219,3 +240,5 @@ def test_issue_13_encode_error_falls_back_to_keyword() -> None:
     ix._vectors = np.zeros((1, 256), dtype=np.int8)
 
     assert [e["name"] for e in ix.search("mail")] == ["a.b/mail"]
+    assert [e["name"] for e in ix.search("mail")] == ["a.b/mail"]
+    assert sum("Failed to encode query" in r.message for r in caplog.records) == 1

@@ -303,11 +303,11 @@ export class ServerSearchIndex {
         .sort(
           (a, b) => b.score - a.score || this._entries[b.i]!.updatedAt.localeCompare(this._entries[a.i]!.updatedAt),
         );
+      // The remaining keyword matches follow in keyword order; their scores stay below the last fused one.
+      const lastFused = ranked.at(-1)?.score ?? 0;
       for (let rank = topKeyword; rank < keyword.length; rank++) {
         const { i } = keyword[rank]!;
-        if (!fused.has(i)) {
-          ranked.push({ i, score: 1 / (RRF_K + rank) + this._entries[i]!.quality * QUALITY_WEIGHT });
-        }
+        if (!fused.has(i)) ranked.push({ i, score: (lastFused * CANDIDATES) / (rank + 1) });
       }
     }
 

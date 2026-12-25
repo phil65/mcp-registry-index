@@ -84,6 +84,11 @@ describe("issue #10: full totals/paging past 200 and accurate stdio filtering", 
     expect(page2.total).toBe(260);
     expect(page2.entries).toHaveLength(110);
     expect(page2.nextOffset).toBeUndefined();
+
+    // Entries past the first 200 keep falling scores, also when their quality is better.
+    const mixed = entries.map((entry, i) => ({ ...entry, title: i % 2 ? entry.title : null, quality: i % 4 }));
+    const scores = new ServerSearchIndex(mixed).search({ query: "email tool", limit: 260 }).hits.map((h) => h.score);
+    expect(scores).toEqual([...scores].sort((x, y) => y - x));
   });
 
   test("stdioOnly and transport: 'stdio' exclude packages whose transport is not stdio", () => {

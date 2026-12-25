@@ -17,6 +17,7 @@ export interface RegistryHeader {
   isSecret?: boolean;
   default?: string;
   value?: string;
+  choices?: string[];
   variables?: Record<string, RegistryInputVariable>;
   [key: string]: unknown;
 }
@@ -34,6 +35,8 @@ export interface RegistryRemote {
 export interface RegistryPackageTransport {
   type?: string;
   url?: string;
+  headers?: RegistryHeader[];
+  variables?: Record<string, RegistryInputVariable>;
   [key: string]: unknown;
 }
 

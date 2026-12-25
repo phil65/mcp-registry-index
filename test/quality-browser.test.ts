@@ -197,6 +197,25 @@ describe("issue #8: slimServer preserves env vars, arguments, URL variables, fil
     expect(entry.server.packages?.[0]?.runtimeArguments).toEqual([{ type: "named", name: "--experimental-sqlite" }]);
     expect(entry.server.packages?.[1]?.fileSha256).toBe("d66e1234567890abcdef");
   });
+
+  test("keeps allowed values, and headers and URL variables of a package that serves HTTP", () => {
+    const transport = {
+      type: "streamable-http",
+      url: "http://localhost:{port}/mcp",
+      headers: [{ name: "Authorization", isRequired: true, isSecret: true, value: "Bearer {token}" }],
+      variables: { port: { default: "3000" } },
+    };
+    const environmentVariables = [{ name: "SCOPE", isRequired: true, choices: ["public", "participant"] }];
+    const headers = [{ name: "X-Region", choices: ["eu", "us"] }];
+    const entry = toIndexedEntry(
+      makeRaw("com.example/choices", {
+        remotes: [{ type: "sse", url: "https://example.com/sse", headers }],
+        packages: [{ registryType: "npm", identifier: "x", transport, environmentVariables }],
+      }),
+    )!;
+    expect(entry.server.remotes?.[0]?.headers).toEqual(headers);
+    expect(entry.server.packages).toEqual([{ registryType: "npm", identifier: "x", transport, environmentVariables }]);
+  });
 });
 
 /** Builds the index of `servers`; returns the page, its items by name and its `buildConfigSnippet`. */

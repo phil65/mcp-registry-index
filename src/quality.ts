@@ -206,6 +206,7 @@ function slimHeader(h: RegistryHeader): RegistryHeader {
     ...(h.isSecret ? { isSecret: true } : {}),
     ...(h.default !== undefined ? { default: h.default } : {}),
     ...(h.value !== undefined ? { value: h.value } : {}),
+    ...(Array.isArray(h.choices) && h.choices.length > 0 ? { choices: h.choices } : {}),
     ...(variables ? { variables } : {}),
   };
 }
@@ -245,6 +246,8 @@ function slimServer(raw: RegistryServer): RegistryServer {
   if (Array.isArray(raw.packages) && raw.packages.length > 0) {
     out.packages = raw.packages.map((p) => {
       const hasTransport = Boolean(p.transport?.type || p.transport?.url);
+      const headers = p.transport?.headers;
+      const variables = slimVariables(p.transport?.variables);
       return {
         ...(p.registryType ? { registryType: p.registryType } : {}),
         ...(p.identifier ? { identifier: p.identifier } : {}),
@@ -256,6 +259,8 @@ function slimServer(raw: RegistryServer): RegistryServer {
               transport: {
                 ...(p.transport?.type ? { type: p.transport.type } : {}),
                 ...(p.transport?.url ? { url: p.transport.url } : {}),
+                ...(Array.isArray(headers) && headers.length > 0 ? { headers: headers.map(slimHeader) } : {}),
+                ...(variables ? { variables } : {}),
               },
             }
           : {}),

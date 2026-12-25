@@ -242,3 +242,38 @@ def test_issue_13_encode_error_falls_back_to_keyword(caplog: pytest.LogCaptureFi
     assert [e["name"] for e in ix.search("mail")] == ["a.b/mail"]
     assert [e["name"] for e in ix.search("mail")] == ["a.b/mail"]
     assert sum("Failed to encode query" in r.message for r in caplog.records) == 1
+
+
+def _index(*entries: tuple[str, str, float]) -> RegistryIndex:
+    """An index of (name, title, quality) without a download."""
+    client = RegistryIndex(use_vectors=False)
+    client.entries = [
+        {
+            "name": name,
+            "title": title,
+            "description": "",
+            "namespace": name.split("/")[0],
+            "publisher": name.split("/")[0].split(".")[-1].lower(),
+            "shortName": name.split("/")[1],
+            "quality": quality,
+            "updatedAt": "2026-06-01T00:00:00.000Z",
+        }
+        for name, title, quality in entries
+    ]
+    client._build_lookup()
+    return client
+
+
+def test_vendor_leads_for_queries_with_generic_words() -> None:
+    client = _index(
+        *((f"io.github.{u}/github-mcp-server", "GitHub MCP Server", 3.5) for u in "abc"),
+        ("io.github.github/github-mcp-server", "", 1.0),
+        *((f"com.{u}/figma", "Figma", 3.5) for u in "abc"),
+        ("com.figma.mcp/mcp", "", 1.0),
+    )
+    for query in ("github", "GitHub MCP", "github mcp server", "mcp servers for github"):
+        assert client.search(query)[0]["name"] == "io.github.github/github-mcp-server"
+    for query in ("figma", "figma mcp"):
+        assert client.search(query)[0]["name"] == "com.figma.mcp/mcp"
+    exact = "io.github.a/github-mcp-server"
+    assert client.search(exact)[0]["name"] == exact

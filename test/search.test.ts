@@ -154,3 +154,43 @@ describe("issue #14: query word deduplication and cap", () => {
     expect(cappedRes.entries).toHaveLength(0);
   });
 });
+
+describe("finding a vendor's own server", () => {
+  const packages = [{ registryType: "npm", identifier: "x", transport: { type: "stdio" } }];
+  const entries = [
+    ...["a", "b", "c"].map((user) =>
+      makeEntry({
+        name: `io.github.${user}/github-mcp-server`,
+        title: "GitHub MCP Server",
+        description: "GitHub from user " + user,
+        remotes: [{ type: "streamable-http", url: `https://${user}.example.com/mcp` }],
+      }),
+    ),
+    makeEntry({ name: "io.github.github/github-mcp-server", description: "Repos and issues", packages }),
+    ...["a", "b", "c"].map((user) =>
+      makeEntry({
+        name: `com.${user}/figma`,
+        title: "Figma",
+        remotes: [{ type: "streamable-http", url: `https://mcp.${user}.com/mcp` }],
+      }),
+    ),
+    makeEntry({ name: "com.figma.mcp/mcp", description: "Design files", packages }),
+    makeEntry({ name: "io.github.mcp/other", description: "A user called mcp", packages }),
+  ];
+  const index = new ServerSearchIndex(entries);
+  const first = (query: string) => index.search({ query }).entries[0]?.name;
+
+  test("words like 'mcp' and 'server' do not hide the vendor", () => {
+    for (const query of ["github", "GitHub MCP", "github mcp server", "mcp servers for github"]) {
+      expect(first(query)).toBe("io.github.github/github-mcp-server");
+    }
+    // A name that is the whole query still leads
+    expect(first("io.github.a/github-mcp-server")).toBe("io.github.a/github-mcp-server");
+    expect(index.search({ query: "mcp server" }).total).toBeGreaterThan(0);
+  });
+
+  test("the vendor of a host like mcp.figma.com is its domain", () => {
+    for (const query of ["figma", "figma mcp"]) expect(first(query)).toBe("com.figma.mcp/mcp");
+    expect(first("mcp")).toBe("io.github.mcp/other");
+  });
+});

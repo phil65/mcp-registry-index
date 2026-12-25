@@ -14,7 +14,7 @@ import logging
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -31,7 +31,12 @@ QUALITY_WEIGHT = 0.002
 _CANDIDATES = 200
 _MAX_QUERY_WORDS = 32
 _MIN_SEMANTIC_SIM = 0.1
+# Weight of an exact match with the query without words like "mcp" and "server": a vendor (5) stays
+# ahead of a title that is the full query (3), and that one ahead of a short name (3 + 1).
+_CORE_WEIGHT = 0.7
 _GENERIC = frozenset({"mcp", "server"})
+# Host labels in front of a vendor's domain: `com.figma.mcp` is Figma's.
+_HOST_LABELS = frozenset({"api", "app", "mcp", "server", "www"})
 _STOPWORDS = frozenset(
     {"a", "an", "and", "for", "in", "mcp", "me", "my", "of", "on", "server", "the", "to", "with"}
 )
@@ -42,8 +47,25 @@ def _words(text: str) -> list[str]:
     return [w for w in _WORD_RE.findall(text.lower()) if len(w) >= 2]
 
 
+def _singular(word: str) -> str:
+    return word[:-1] if len(word) > 4 and word.endswith("s") else word
+
+
+def _vendor(entry: dict[str, Any]) -> str:
+    """The publisher, for a namespace like `com.figma.mcp` the label of the domain, not the host."""
+    namespace = entry.get("namespace", "")
+    labels = namespace.lower().split(".")
+    is_domain = len(labels) > 2 and not namespace.startswith("io.github.")
+    return labels[-2] if is_domain and entry["publisher"] in _HOST_LABELS else entry["publisher"]
+
+
+def _query_core(term: str) -> str:
+    """What a query is about: "github" for "github mcp server"; the query when nothing else is left."""
+    return " ".join(w for w in term.split() if _singular(w) not in _STOPWORDS) or term
+
+
 def _query_words(query: str) -> list[str]:
-    raw = [w[:-1] if len(w) > 4 and w.endswith("s") else w for w in _words(query)]
+    raw = [_singular(w) for w in _words(query)]
     source = [w for w in raw if w not in _STOPWORDS] or raw
     return list(dict.fromkeys(source))[:_MAX_QUERY_WORDS]
 
@@ -62,6 +84,29 @@ def _has_stdio_package(entry: dict[str, Any]) -> bool:
         if not isinstance(ttype, str) or not ttype.strip() or ttype.strip().lower() == "stdio":
             return True
     return False
+
+
+class _Text(NamedTuple):
+    """The searched text of an entry, in lower case."""
+
+    name: str
+    namespace: str
+    vendor: str
+    short: str
+    title: str
+    description: str
+    name_words: set[str]
+
+
+def _exact_lead(t: _Text, term: str) -> float:
+    """Lead of an entry whose name, namespace, vendor or title is `term`."""
+    return (
+        (10.0 if t.name == term else 0.0)
+        + (5.0 if t.namespace == term else 0.0)
+        + (5.0 if t.vendor == term else 0.0)
+        + (3.0 if t.short == term or t.title == term else 0.0)
+        + (1.0 if t.short.startswith(term) else 0.0)
+    )
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -92,7 +137,7 @@ class RegistryIndex:
         self.entries: list[dict[str, Any]] = []
         self._vectors: np.ndarray | None = None
         self._by_name: dict[str, dict[str, Any]] = {}
-        self._text: list[tuple[str, str, str, set[str]]] = []
+        self._text: list[_Text] = []
 
     def _read_cache(
         self, meta_path: Path, servers_path: Path, vec_path: Path
@@ -204,11 +249,14 @@ class RegistryIndex:
         limit = max(1.0, NAMESPACE_WORD_MAX_SHARE * len(self.entries))
         common = {w for w, c in counts.items() if c > limit}
         self._text = [
-            (
-                e["shortName"].lower(),
-                (e.get("title") or "").lower(),
-                e.get("description", "").lower(),
-                (set(_words(e["shortName"])) - _GENERIC) | (ns - common),
+            _Text(
+                name=e["name"].lower(),
+                namespace=e.get("namespace", "").lower(),
+                vendor=_vendor(e),
+                short=e["shortName"].lower(),
+                title=(e.get("title") or "").lower(),
+                description=e.get("description", "").lower(),
+                name_words=(set(_words(e["shortName"])) - _GENERIC) | (ns - common),
             )
             for e, ns in zip(self.entries, ns_sets, strict=True)
         ]
@@ -280,20 +328,18 @@ class RegistryIndex:
             return [self.entries[i] for i in eligible[offset : offset + limit]]
 
         term, words = q.lower(), _query_words(q)
+        core = _query_core(term)
         exact: dict[int, float] = {}
         keyword: list[tuple[float, int]] = []
         for i in eligible:
-            e = self.entries[i]
-            short, title, desc, nwords = self._text[i]
-            boost = (
-                (10.0 if e["name"].lower() == term else 0.0)
-                + (5.0 if e.get("namespace", "").lower() == term else 0.0)
-                + (5.0 if e["publisher"] == term else 0.0)
-                + (3.0 if short == term or title == term else 0.0)
-                + (1.0 if short.startswith(term) else 0.0)
-            )
+            t = self._text[i]
+            boost = _exact_lead(t, term)
+            if core != term:
+                boost = max(boost, _CORE_WEIGHT * _exact_lead(t, core))
             score = boost + sum(
-                1.0 if (w in short or w in title or w in nwords) else (0.3 if w in desc else 0.0)
+                1.0
+                if (w in t.short or w in t.title or w in t.name_words)
+                else (0.3 if w in t.description else 0.0)
                 for w in words
             )
             if score > 0:

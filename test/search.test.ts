@@ -1,0 +1,151 @@
+import { describe, expect, test } from "bun:test";
+import { ServerSearchIndex, toIndexedEntry, type IndexedServerEntry, type RegistryServerEntry } from "../src/index.js";
+
+function makeEntry(overrides: {
+  name: string;
+  title?: string;
+  description?: string;
+  remotes?: { type: string; url: string }[];
+  packages?: { registryType: string; identifier: string; transport?: { type: string } }[];
+  updatedAt?: string;
+}): IndexedServerEntry {
+  const raw: RegistryServerEntry = {
+    server: {
+      name: overrides.name,
+      title: overrides.title,
+      description: overrides.description ?? "",
+      remotes: overrides.remotes,
+      packages: overrides.packages,
+    },
+    _meta: {
+      "io.modelcontextprotocol.registry/official": {
+        status: "active",
+        isLatest: true,
+        updatedAt: overrides.updatedAt ?? "2026-06-01T00:00:00.000Z",
+      },
+    },
+  };
+  return toIndexedEntry(raw)!;
+}
+
+describe("issue #6: exact full registry name and namespace search", () => {
+  test("ranks exact registry name first even when shortName is generic 'mcp' and 'com' is a common namespace word", () => {
+    const entries: IndexedServerEntry[] = [];
+    for (let i = 0; i < 250; i++) {
+      entries.push(
+        makeEntry({
+          name: `com.comment${i}/comment-notion-${i}`,
+          title: `Comment Notion ${i}`,
+          description: "Compare common comments and notion docs",
+          remotes: [{ type: "streamable-http", url: `https://comment${i}.com/mcp` }],
+        }),
+      );
+    }
+    entries.push(
+      makeEntry({
+        name: "com.notion/mcp",
+        title: "Notion",
+        description: "Workspace docs",
+        remotes: [{ type: "streamable-http", url: "https://mcp.notion.com/mcp" }],
+      }),
+    );
+
+    const index = new ServerSearchIndex(entries);
+
+    const byFullName = index.search({ query: "com.notion/mcp" });
+    expect(byFullName.entries[0]?.name).toBe("com.notion/mcp");
+
+    const byNamespace = index.search({ query: "com.notion" });
+    expect(byNamespace.entries[0]?.name).toBe("com.notion/mcp");
+  });
+});
+
+describe("issue #10: full totals/paging past 200 and accurate stdio filtering", () => {
+  test("reports exact total and paginates beyond 200 keyword matches", () => {
+    const entries: IndexedServerEntry[] = [];
+    for (let i = 0; i < 260; i++) {
+      entries.push(
+        makeEntry({
+          name: `org.mail${i}/email-tool-${i}`,
+          title: `Email Tool ${i}`,
+          description: "Send and receive email messages",
+          packages: [{ registryType: "npm", identifier: `email-${i}`, transport: { type: "stdio" } }],
+        }),
+      );
+    }
+
+    const index = new ServerSearchIndex(entries);
+    const page1 = index.search({ query: "email", limit: 150, offset: 0 });
+    expect(page1.total).toBe(260);
+    expect(page1.entries).toHaveLength(150);
+    expect(page1.nextOffset).toBe(150);
+
+    const page2 = index.search({ query: "email", limit: 150, offset: 150 });
+    expect(page2.total).toBe(260);
+    expect(page2.entries).toHaveLength(110);
+    expect(page2.nextOffset).toBeUndefined();
+  });
+
+  test("stdioOnly and transport: 'stdio' exclude packages whose transport is not stdio", () => {
+    const entries = [
+      makeEntry({
+        name: "ai.sosumi/sosumi",
+        packages: [{ registryType: "npm", identifier: "sosumi", transport: { type: "streamable-http" } }],
+      }),
+      makeEntry({
+        name: "com.example/stdio-srv",
+        packages: [{ registryType: "npm", identifier: "stdio-srv", transport: { type: "stdio" } }],
+      }),
+      makeEntry({
+        name: "com.example/mixed-srv",
+        packages: [
+          { registryType: "npm", identifier: "mixed-http", transport: { type: "streamable-http" } },
+          { registryType: "pypi", identifier: "mixed-stdio", transport: { type: "stdio" } },
+        ],
+      }),
+    ];
+
+    const index = new ServerSearchIndex(entries);
+    const stdioOnlyNames = index
+      .search({ stdioOnly: true })
+      .entries.map((e) => e.name)
+      .sort();
+    expect(stdioOnlyNames).toEqual(["com.example/mixed-srv", "com.example/stdio-srv"]);
+
+    const transportStdioNames = index
+      .search({ transport: "stdio" })
+      .entries.map((e) => e.name)
+      .sort();
+    expect(transportStdioNames).toEqual(["com.example/mixed-srv", "com.example/stdio-srv"]);
+  });
+});
+
+describe("issue #14: query word deduplication and cap", () => {
+  test("repeated words do not inflate score or multiply work, and words past the cap are ignored", () => {
+    const target = makeEntry({
+      name: "com.example/needle",
+      title: "Needle",
+      description: "Contains needle token",
+      packages: [{ registryType: "npm", identifier: "needle", transport: { type: "stdio" } }],
+    });
+    const decoy = makeEntry({
+      name: "com.example/other",
+      title: "Other",
+      description: "Contains alpha token",
+      packages: [{ registryType: "npm", identifier: "other", transport: { type: "stdio" } }],
+    });
+    const index = new ServerSearchIndex([target, decoy]);
+
+    // Repeating "alpha" 50 times must NOT outrank a query with "alpha" once when scoring against "needle"
+    const repeated = `${Array(50).fill("alpha").join(" ")} needle`;
+    const once = "alpha needle";
+    const resRepeated = index.search({ query: repeated });
+    const resOnce = index.search({ query: once });
+    expect(resRepeated.entries.map((e) => e.name)).toEqual(resOnce.entries.map((e) => e.name));
+
+    // A word placed after 40 distinct words is beyond the 32-word cap and does not match
+    const prefix = Array.from({ length: 40 }, (_, i) => `filler${i}`).join(" ");
+    const cappedRes = index.search({ query: `${prefix} needle` });
+    expect(cappedRes.entries).toHaveLength(0);
+  });
+});

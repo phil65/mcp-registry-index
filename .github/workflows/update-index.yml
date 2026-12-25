@@ -3,7 +3,12 @@ name: Update MCP Registry Index
 on:
   schedule:
     - cron: "0 4 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      allow_drop:
+        description: "Allow publishing even if serverCount drops by more than 20%"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,10 +30,13 @@ jobs:
       - name: Crawl official MCP Registry & build index
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ALLOW_DROP: ${{ inputs.allow_drop }}
         run: |
-          bun run scripts/build-index.ts \
-            --out-dir site \
-            --previous-url https://phil65.github.io/mcp-registry-index
+          args=(--out-dir site --previous-url https://phil65.github.io/mcp-registry-index)
+          if [ "${ALLOW_DROP}" = "true" ]; then
+            args+=(--allow-drop)
+          fi
+          bun run scripts/build-index.ts "${args[@]}"
       - name: Compute potion-256 int8 static embeddings
         run: uv run scripts/embed_potion.py --site-dir site
       - uses: actions/configure-pages@v6.0.0

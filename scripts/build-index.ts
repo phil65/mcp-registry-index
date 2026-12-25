@@ -122,11 +122,18 @@ export async function fetchRegistryPage(options: {
     throw new Error(`MCP Registry request failed: ${response.status} ${response.statusText}`);
   }
 
-  const body = (await response.json()) as {
-    servers?: unknown[];
+  const rawBody = (await response.json()) as unknown;
+  if (!rawBody || typeof rawBody !== "object") {
+    throw new Error("Invalid MCP Registry response: expected JSON object");
+  }
+  const body = rawBody as {
+    servers?: unknown;
     metadata?: { nextCursor?: string };
   };
-  const rawList = Array.isArray(body.servers) ? body.servers : [];
+  if (body.servers !== null && !Array.isArray(body.servers)) {
+    throw new Error("Invalid MCP Registry response: missing or non-array servers field");
+  }
+  const rawList = body.servers ?? [];
   const entries: RegistryServerEntry[] = [];
   let skipped = 0;
   for (const raw of rawList) {
@@ -174,7 +181,9 @@ export async function crawlRegistry(
 
   do {
     if (cursor) {
-      if (seenCursors.has(cursor)) break;
+      if (seenCursors.has(cursor)) {
+        throw new Error(`Repeated pagination cursor from MCP Registry: ${cursor}`);
+      }
       seenCursors.add(cursor);
     }
     const page = await fetchRegistryPage({
@@ -1072,6 +1081,40 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
 `;
 }
 
+/** Load previous `meta.json` from disk or URL for crawl drop validation. */
+async function loadPreviousMeta(options: {
+  previousDir?: string;
+  previousUrl?: string;
+  fetchImpl?: FetchLike;
+  log?: (msg: string) => void;
+}): Promise<IndexMeta | null> {
+  if (options.previousDir) {
+    try {
+      const raw = await readFile(path.join(options.previousDir, "meta.json"), "utf8");
+      const parsed = JSON.parse(raw) as Partial<IndexMeta>;
+      if (typeof parsed.serverCount === "number") return parsed as IndexMeta;
+    } catch {
+      // No local previous meta.json available.
+    }
+  }
+  if (options.previousUrl) {
+    const base = options.previousUrl.replace(/\/+$/, "");
+    const fetchImpl = options.fetchImpl ?? fetch;
+    try {
+      const res = await fetchImpl(`${base}/meta.json`, {
+        headers: { Accept: "application/json" },
+      });
+      if (res.ok) {
+        const parsed = (await res.json()) as Partial<IndexMeta>;
+        if (typeof parsed.serverCount === "number") return parsed as IndexMeta;
+      }
+    } catch (error) {
+      options.log?.(`Previous meta.json unavailable at ${base}: ${String(error)}`);
+    }
+  }
+  return null;
+}
+
 export interface BuildIndexOptions {
   outDir: string;
   apiBase?: string;
@@ -1085,6 +1128,9 @@ export interface BuildIndexOptions {
   fetchImpl?: FetchLike;
   maxAttempts?: number;
   baseDelayMs?: number;
+  allowDrop?: boolean;
+  maxDropFraction?: number;
+  maxMalformedShare?: number;
   log?: (msg: string) => void;
 }
 
@@ -1118,6 +1164,37 @@ export async function buildIndex(options: BuildIndexOptions): Promise<BuildIndex
 
   let openaiReused = 0;
   let openaiEmbedded = 0;
+
+  if (crawl.entries.length === 0) {
+    throw new Error(`Crawl aborted: produced 0 indexed servers across ${crawl.pages} pages`);
+  }
+
+  const totalSeen = crawl.rawCount + crawl.skippedMalformed;
+  const malformedShare = totalSeen > 0 ? crawl.skippedMalformed / totalSeen : 0;
+  const maxMalformedShare = options.maxMalformedShare ?? (totalSeen >= 20 ? 0.2 : 0.5);
+  if (malformedShare > maxMalformedShare) {
+    throw new Error(
+      `Crawl aborted: ${crawl.skippedMalformed}/${totalSeen} records (${(malformedShare * 100).toFixed(1)}%) were malformed`,
+    );
+  }
+
+  if (!options.allowDrop && (options.previousDir || options.previousUrl)) {
+    const prevMeta = await loadPreviousMeta({
+      previousDir: options.previousDir,
+      previousUrl: options.previousUrl,
+      fetchImpl: options.fetchImpl,
+      log,
+    });
+    if (prevMeta && prevMeta.serverCount > 0) {
+      const maxDrop = options.maxDropFraction ?? 0.2;
+      const minAllowed = Math.floor(prevMeta.serverCount * (1 - maxDrop));
+      if (crawl.entries.length < minAllowed) {
+        throw new Error(
+          `Crawl aborted: serverCount dropped from ${prevMeta.serverCount} to ${crawl.entries.length} (below ${minAllowed}; pass --allow-drop to accept)`,
+        );
+      }
+    }
+  }
 
   await mkdir(options.outDir, { recursive: true });
 
@@ -1224,10 +1301,12 @@ function parseCliArgs(argv: string[]): {
   outDir: string;
   previousDir?: string;
   previousUrl?: string;
+  allowDrop: boolean;
 } {
   let outDir = "site";
   let previousDir: string | undefined;
   let previousUrl: string | undefined;
+  let allowDrop = false;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -1237,9 +1316,11 @@ function parseCliArgs(argv: string[]): {
       previousDir = argv[++i]!;
     } else if (arg === "--previous-url" && argv[i + 1]) {
       previousUrl = argv[++i]!;
+    } else if (arg === "--allow-drop") {
+      allowDrop = true;
     }
   }
-  return { outDir, previousDir, previousUrl };
+  return { outDir, previousDir, previousUrl, allowDrop };
 }
 
 const isMain =
@@ -1253,6 +1334,7 @@ if (isMain) {
     outDir: args.outDir,
     previousDir: args.previousDir,
     previousUrl: args.previousUrl,
+    allowDrop: args.allowDrop,
     openaiApiKey: process.env["OPENAI_API_KEY"],
   }).catch((error) => {
     console.error(error);

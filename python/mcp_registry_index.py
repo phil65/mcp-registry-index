@@ -87,43 +87,32 @@ class RegistryIndex:
         self.use_vectors = use_vectors
         self._embedder = embedder
         self._embedder_failed = False
+        self._encode_warned = False
         self.timeout = timeout
         self.entries: list[dict[str, Any]] = []
         self._vectors: np.ndarray | None = None
         self._by_name: dict[str, dict[str, Any]] = {}
         self._text: list[tuple[str, str, str, set[str]]] = []
 
-    def _has_complete_cache(self, meta_path: Path, servers_path: Path, vec_path: Path) -> bool:
-        if not (meta_path.exists() and servers_path.exists()):
-            return False
+    def _read_cache(
+        self, meta_path: Path, servers_path: Path, vec_path: Path
+    ) -> tuple[dict[str, Any], dict[str, Any], bool] | None:
+        """The cached snapshot and whether all of it is there; `None` when it can't be read."""
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             servers = json.loads(servers_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return False
+            return None
         entries = servers.get("entries") if isinstance(servers, dict) else None
         if not isinstance(meta, dict) or not isinstance(entries, list):
-            return False
-        meta_built = meta.get("builtAt")
-        servers_built = servers.get("builtAt")
-        if (
-            isinstance(meta_built, str)
-            and isinstance(servers_built, str)
-            and meta_built != servers_built
-        ):
-            return False
-        if self.use_vectors:
-            vinfo = meta.get("vectors", {}).get("potion-256")
-            if isinstance(vinfo, dict):
-                dims = int(vinfo.get("dimensions", 0))
-                if dims <= 0 or not vec_path.exists():
-                    return False
-                try:
-                    if vec_path.stat().st_size != len(entries) * dims:
-                        return False
-                except OSError:
-                    return False
-        return True
+            return None
+        built = meta.get("builtAt"), servers.get("builtAt")
+        complete = not (all(isinstance(b, str) for b in built) and built[0] != built[1])
+        vinfo = meta.get("vectors", {}).get("potion-256") if self.use_vectors else None
+        if isinstance(vinfo, dict):
+            size = vec_path.stat().st_size if vec_path.exists() else -1
+            complete = complete and size == len(entries) * int(vinfo.get("dimensions", 0))
+        return meta, servers, complete
 
     def refresh(self) -> None:
         """Fetch latest snapshot with If-None-Match ETag validation; falls back to cache offline."""
@@ -131,9 +120,11 @@ class RegistryIndex:
         servers_path = self.cache_dir / "servers.json"
         vec_path = self.cache_dir / "vectors-potion-256.i8.bin"
 
-        cache_ready = meta_path.exists() and servers_path.exists()
+        # Parsed once: servers.json is about 65 MB.
+        cached = self._read_cache(meta_path, servers_path, vec_path)
+        cache_ready = cached is not None
         headers = {"Accept": "application/json"}
-        if etag_path.exists() and self._has_complete_cache(meta_path, servers_path, vec_path):
+        if etag_path.exists() and cached and cached[2]:
             headers["If-None-Match"] = etag_path.read_text(encoding="utf-8").strip()
 
         try:
@@ -142,6 +133,7 @@ class RegistryIndex:
                 meta_bytes = resp.read()
                 meta = json.loads(meta_bytes)
                 etag = resp.headers.get("ETag")
+            cached = None  # not two snapshots in memory at once; read again if the download fails
 
             servers_file = meta.get("serversFile", "servers.json")
             with urlopen(f"{self.base_url}/{servers_file}", timeout=self.timeout) as sresp:
@@ -187,18 +179,18 @@ class RegistryIndex:
             _atomic_write(meta_path, meta_bytes)
             if etag and vectors_complete:
                 _atomic_write(etag_path, etag.encode("utf-8"))
-        except HTTPError as exc:
-            if exc.code != 304 and not cache_ready:
-                raise
-        except (URLError, http.client.HTTPException, OSError, ValueError):
+        except (HTTPError, URLError, http.client.HTTPException, OSError, ValueError):
             if not cache_ready:
                 raise
+            cached = cached or self._read_cache(meta_path, servers_path, vec_path)
+            if cached is None:
+                raise
+            meta, servers_payload, vectors_complete = cached
 
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        self.entries = json.loads(servers_path.read_text(encoding="utf-8")).get("entries", [])
+        self.entries = servers_payload["entries"]
         self._vectors = None
         vinfo = meta.get("vectors", {}).get("potion-256") if self.use_vectors else None
-        if vinfo and vec_path.exists():
+        if vinfo and vectors_complete and vec_path.exists():
             dims = int(vinfo["dimensions"])
             raw = np.frombuffer(vec_path.read_bytes(), dtype=np.int8)
             if raw.size == len(self.entries) * dims:
@@ -243,7 +235,9 @@ class RegistryIndex:
         try:
             vec = np.asarray(self._embedder.encode([query])[0], dtype=np.float32)
         except Exception as exc:
-            _log.warning("Failed to encode query; falling back to keyword search: %s", exc)
+            if not self._encode_warned:
+                self._encode_warned = True
+                _log.warning("Failed to encode query; falling back to keyword search: %s", exc)
             return None
         norm = float(np.linalg.norm(vec))
         return vec / norm if norm > 0 else None

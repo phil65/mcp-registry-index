@@ -17,6 +17,9 @@ export const QUALITY_WEIGHT = 0.002;
 /** Maximum candidates retained per ranking list before RRF fusion. */
 const CANDIDATES = 200;
 
+/** Maximum unique query words scored per search to avoid blocking on huge pasted queries. */
+const MAX_QUERY_WORDS = 32;
+
 /** Minimum cosine similarity required for a vector-only hit to enter RRF fusion. */
 const MIN_SEMANTIC_SIMILARITY = 0.1;
 
@@ -46,14 +49,35 @@ function splitWords(text: string): string[] {
     .filter((w) => w.length >= 2);
 }
 
-/** Tokenize a search query, stripping simple trailing plurals so "emails" finds "email". */
+/** Tokenize a search query, stripping simple trailing plurals, deduplicating, and capping length. */
 function queryWords(query: string): string[] {
   const raw = splitWords(query).map((w) => (w.length > 4 && w.endsWith("s") ? w.slice(0, -1) : w));
   const filtered = raw.filter((w) => !QUERY_STOPWORDS.has(w));
-  return filtered.length > 0 ? filtered : raw;
+  const source = filtered.length > 0 ? filtered : raw;
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const w of source) {
+    if (seen.has(w)) continue;
+    seen.add(w);
+    unique.push(w);
+    if (unique.length >= MAX_QUERY_WORDS) break;
+  }
+  return unique;
+}
+
+function hasStdioPackage(entry: IndexedServerEntry): boolean {
+  if (!entry.hasPackages) return false;
+  const packages = entry.server?.packages;
+  if (!Array.isArray(packages) || packages.length === 0) return true;
+  return packages.some((pkg) => {
+    const type = pkg?.transport?.type;
+    return typeof type !== "string" || type.trim() === "" || type.trim().toLowerCase() === "stdio";
+  });
 }
 
 interface IndexedText {
+  name: string;
+  namespace: string;
   shortName: string;
   title: string;
   description: string;
@@ -120,6 +144,8 @@ export class ServerSearchIndex {
         if (!common.has(word)) nameWords.add(word);
       }
       return {
+        name: entry.name.toLowerCase(),
+        namespace: entry.namespace.toLowerCase(),
         shortName: entry.shortName.toLowerCase(),
         title: (entry.title ?? "").toLowerCase(),
         description: entry.description.toLowerCase(),
@@ -179,10 +205,10 @@ export class ServerSearchIndex {
     for (let i = 0; i < this._entries.length; i++) {
       const entry = this._entries[i]!;
       if (options.remoteOnly && !entry.hasRemote) continue;
-      if (options.stdioOnly && !entry.hasPackages) continue;
+      if (options.stdioOnly && !hasStdioPackage(entry)) continue;
       if (transportFilter) {
         const matchesTransport =
-          transportFilter === "stdio" ? entry.hasPackages : entry.remoteTypes.includes(transportFilter);
+          transportFilter === "stdio" ? hasStdioPackage(entry) : entry.remoteTypes.includes(transportFilter);
         if (!matchesTransport) continue;
       }
       if (packageTypeFilter && !entry.packageTypes.includes(packageTypeFilter)) {
@@ -211,6 +237,8 @@ export class ServerSearchIndex {
         const entry = this._entries[i]!;
         const t = this._text[i]!;
         const boost =
+          (t.name === term ? 10 : 0) +
+          (t.namespace === term ? 5 : 0) +
           (entry.publisher === term ? 5 : 0) +
           (t.shortName === term || t.title === term ? 3 : 0) +
           (t.shortName.startsWith(term) ? 1 : 0);
@@ -275,6 +303,12 @@ export class ServerSearchIndex {
         .sort(
           (a, b) => b.score - a.score || this._entries[b.i]!.updatedAt.localeCompare(this._entries[a.i]!.updatedAt),
         );
+      for (let rank = topKeyword; rank < keyword.length; rank++) {
+        const { i } = keyword[rank]!;
+        if (!fused.has(i)) {
+          ranked.push({ i, score: 1 / (RRF_K + rank) + this._entries[i]!.quality * QUALITY_WEIGHT });
+        }
+      }
     }
 
     const page = ranked.slice(offset, offset + limit);

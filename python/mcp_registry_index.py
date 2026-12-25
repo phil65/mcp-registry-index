@@ -25,6 +25,7 @@ NAMESPACE_WORD_MAX_SHARE = 0.005
 RRF_K = 60
 QUALITY_WEIGHT = 0.002
 _CANDIDATES = 200
+_MAX_QUERY_WORDS = 32
 _MIN_SEMANTIC_SIM = 0.1
 _GENERIC = frozenset({"mcp", "server"})
 _STOPWORDS = frozenset(
@@ -39,7 +40,24 @@ def _words(text: str) -> list[str]:
 
 def _query_words(query: str) -> list[str]:
     raw = [w[:-1] if len(w) > 4 and w.endswith("s") else w for w in _words(query)]
-    return [w for w in raw if w not in _STOPWORDS] or raw
+    source = [w for w in raw if w not in _STOPWORDS] or raw
+    return list(dict.fromkeys(source))[:_MAX_QUERY_WORDS]
+
+
+def _has_stdio_package(entry: dict[str, Any]) -> bool:
+    if not entry.get("hasPackages"):
+        return False
+    packages = (entry.get("server") or {}).get("packages")
+    if not isinstance(packages, list) or not packages:
+        return True
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        transport = pkg.get("transport")
+        ttype = transport.get("type") if isinstance(transport, dict) else None
+        if not isinstance(ttype, str) or not ttype.strip() or ttype.strip().lower() == "stdio":
+            return True
+    return False
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -163,10 +181,10 @@ class RegistryIndex:
             i
             for i, e in enumerate(self.entries)
             if (not remote_only or e.get("hasRemote"))
-            and (not stdio_only or e.get("hasPackages"))
+            and (not stdio_only or _has_stdio_package(e))
             and (
                 not tf
-                or (e.get("hasPackages") if tf == "stdio" else tf in e.get("remoteTypes", ()))
+                or (_has_stdio_package(e) if tf == "stdio" else tf in e.get("remoteTypes", ()))
             )
             and (not pf or pf in e.get("packageTypes", ()))
         ]
@@ -185,7 +203,9 @@ class RegistryIndex:
             e = self.entries[i]
             short, title, desc, nwords = self._text[i]
             boost = (
-                (5.0 if e["publisher"] == term else 0.0)
+                (10.0 if e["name"].lower() == term else 0.0)
+                + (5.0 if e.get("namespace", "").lower() == term else 0.0)
+                + (5.0 if e["publisher"] == term else 0.0)
                 + (3.0 if short == term or title == term else 0.0)
                 + (1.0 if short.startswith(term) else 0.0)
             )
@@ -220,4 +240,6 @@ class RegistryIndex:
             ),
             reverse=True,
         )
+        if len(keyword) > _CANDIDATES:
+            ranked.extend(i for _, i in keyword[_CANDIDATES:] if i not in fused)
         return [self.entries[i] for i in ranked[offset : offset + limit]]

@@ -19,10 +19,13 @@ import {
   type FetchLike,
   type IndexedServerEntry,
   type IndexMeta,
+  type RegistryInputVariable,
+  type RegistryPackage,
   type RegistryServerEntry,
   type ServersFile,
   type VectorModelInfo,
 } from "../src/index.js";
+import { hasStdioPackage } from "../src/search.js";
 
 export const MCP_REGISTRY_API_BASE = "https://registry.modelcontextprotocol.io/v0.1";
 export const INDEX_VERSION = 1;
@@ -379,10 +382,12 @@ interface BrowserServerItem {
   rt?: string[];
   /** Package registry types */
   pt?: string[];
+  /** 1 when a package talks over stdio */
+  io?: 1;
   /** Connectable remotes */
   r?: { t: string; u: string; h?: Record<string, string> }[];
-  /** Stdio/installable packages */
-  k?: { t: string; id: string }[];
+  /** Stdio/installable packages, with the environment variables ("" to fill in) and arguments they need */
+  k?: { t: string; id: string; e?: Record<string, string>; a?: string[] }[];
   /** 1 when hosted on the publisher's own verified reverse-DNS domain */
   v?: 1;
   /** HTTPS icon URL */
@@ -393,12 +398,59 @@ interface BrowserServerItem {
   web?: string;
 }
 
+/** What the registry says about one environment variable or argument of a package. */
+interface PackageInput extends RegistryInputVariable {
+  type?: string;
+  name?: string;
+  valueHint?: string;
+  format?: string;
+  variables?: Record<string, RegistryInputVariable>;
+}
+
+/** The value to write into a config: fixed, else a default; `""` when the user has to fill it in, else `null`. */
+function neededValue(input: PackageInput): string | null {
+  if (typeof input.value !== "string" || !input.value) return input.isRequired ? String(input.default ?? "") : null;
+  let optional = !input.isRequired;
+  const value = input.value.replace(/\{([^{}]+)\}/g, (placeholder, name: string) => {
+    const variable = input.variables?.[name];
+    const known = variable?.value ?? variable?.default;
+    if (known === undefined && variable?.isRequired) optional = false;
+    return known ?? placeholder;
+  });
+  // A setting made of placeholders that nobody has to fill in
+  return optional && value.includes("{") && input.variables ? null : value;
+}
+
+function neededEnv(pkg: RegistryPackage): Record<string, string> | undefined {
+  const env: Record<string, string> = {};
+  for (const input of pkg.environmentVariables ?? []) {
+    const value = neededValue(input);
+    if (input.name && value !== null) env[input.name] = value;
+  }
+  return Object.keys(env).length > 0 ? env : undefined;
+}
+
+function neededArgs(pkg: RegistryPackage): string[] | undefined {
+  const args: string[] = [];
+  for (const input of (pkg.packageArguments ?? []) as PackageInput[]) {
+    const value = input && neededValue(input);
+    if (typeof value !== "string") continue;
+    if (input.type === "named" && input.name) args.push(input.name);
+    if (value) args.push(value);
+    else if (input.format !== "boolean") {
+      const hint = String(input.valueHint ?? input.name ?? "value").toUpperCase();
+      args.push(`<YOUR_${hint.replace(/[^A-Z0-9]+/g, "_").replace(/^_+/, "")}>`);
+    }
+  }
+  return args.length > 0 ? args : undefined;
+}
+
 function toBrowserItem(entry: IndexedServerEntry): BrowserServerItem {
   const remotes = getConnectableRemotes(entry.server);
   const pkgs = (entry.server.packages ?? [])
     .filter((p) => typeof p.identifier === "string" && p.identifier.length > 0)
     .slice(0, 3)
-    .map((p) => ({ t: p.registryType ?? "package", id: p.identifier! }));
+    .map((p) => ({ t: p.registryType ?? "package", id: p.identifier!, e: neededEnv(p), a: neededArgs(p) }));
   const icon = getServerIcon(entry.server);
   const item: BrowserServerItem = {
     n: entry.name,
@@ -411,6 +463,7 @@ function toBrowserItem(entry: IndexedServerEntry): BrowserServerItem {
   if (entry.title) item.t = entry.title;
   if (entry.remoteTypes.length > 0) item.rt = entry.remoteTypes;
   if (entry.packageTypes.length > 0) item.pt = entry.packageTypes;
+  if (hasStdioPackage(entry)) item.io = 1;
   if (remotes.length > 0) {
     item.r = remotes.slice(0, 2).map((rem) => {
       const req = remoteRequiredHeaders(rem);
@@ -758,14 +811,28 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
       return "hsl(" + (Math.abs(h) % 360) + " 58% 42%)";
     }
 
+    // As in src/search.ts
+    const STOPWORDS = new Set(["a", "an", "and", "for", "in", "mcp", "me", "my", "of", "on", "server", "the", "to", "with"]);
+
+    function singular(w) {
+      return w.length > 4 && w.endsWith("s") ? w.slice(0, -1) : w;
+    }
+
     function tokenize(q) {
-      return q.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 2)
-        .map((w) => (w.length > 4 && w.endsWith("s") ? w.slice(0, -1) : w));
+      const raw = q.toLowerCase().split(/[^\\p{L}\\p{N}]+/u).filter((w) => w.length >= 2).map(singular);
+      const words = raw.filter((w) => !STOPWORDS.has(w));
+      return [...new Set(words.length > 0 ? words : raw)];
+    }
+
+    // "github" for "github mcp server"
+    function queryCore(q) {
+      return q.split(/\\s+/).filter((w) => !STOPWORDS.has(singular(w))).join(" ") || q;
     }
 
     function prep(raw) {
       return raw.map((it) => ({
         ...it,
+        _n: it.n.toLowerCase(),
         _s: it.s.toLowerCase(),
         _t: (it.t || "").toLowerCase(),
         _d: (it.d || "").toLowerCase(),
@@ -776,13 +843,14 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
     function runFilter() {
       const q = searchInput.value.trim().toLowerCase();
       const words = q ? tokenize(q) : [];
+      const core = queryCore(q);
       const sortBy = sortSelect.value;
 
       const matches = [];
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
         if (activeFilter === "remote" && !(it.rt && it.rt.length)) continue;
-        if (activeFilter === "stdio" && !(it.pt && it.pt.length)) continue;
+        if (activeFilter === "stdio" && !it.io) continue;
         if (activeFilter === "verified" && !it.v) continue;
 
         if (!q) {
@@ -790,7 +858,8 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
           continue;
         }
         let score = 0;
-        if (it._p === q) score += 8;
+        if (it._n === q || it._n === core) score += 20;
+        if (it._p === q || it._p === core) score += 8;
         if (it._s === q || it._t === q) score += 6;
         else if (it._s.startsWith(q) || it._t.startsWith(q)) score += 3;
 
@@ -910,41 +979,42 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
 
     function buildConfigSnippet(it) {
       const key = it.s || it.p || "mcp-server";
+      const fillIn = (values) => Object.fromEntries(
+        Object.entries(values).map(([name, value]) => [name, value || "<YOUR_" + name.toUpperCase().replace(/[^A-Z0-9]+/g, "_") + ">"]),
+      );
       if (it.r && it.r.length > 0) {
         const rem = it.r[0];
         const cfg = { type: rem.t, url: rem.u };
         if (rem.h) {
-          const entries = Array.isArray(rem.h) ? rem.h.map((h) => [h, ""]) : Object.entries(rem.h);
-          if (entries.length > 0) {
-            cfg.headers = Object.fromEntries(
-              entries.map(([name, tpl]) => [name, tpl || "<YOUR_" + name.toUpperCase().replace(/[^A-Z0-9]+/g, "_") + ">"]),
-            );
-          }
+          const headers = Array.isArray(rem.h) ? Object.fromEntries(rem.h.map((h) => [h, ""])) : rem.h;
+          if (Object.keys(headers).length > 0) cfg.headers = fillIn(headers);
         }
         return JSON.stringify({ mcpServers: { [key]: cfg } }, null, 2);
       }
       if (it.k && it.k.length > 0) {
         const p = it.k[0];
         const t = (p.t || "").toLowerCase();
-        if (t === "pypi") {
-          return JSON.stringify({ mcpServers: { [key]: { command: "uvx", args: [p.id] } } }, null, 2);
-        }
-        if (t === "npm") {
-          return JSON.stringify({ mcpServers: { [key]: { command: "npx", args: ["-y", p.id] } } }, null, 2);
-        }
+        const env = p.e ? fillIn(p.e) : undefined;
+        const extra = p.a || [];
+        const config = (command, args) => JSON.stringify({ mcpServers: { [key]: { command, args, env } } }, null, 2);
+        if (t === "pypi") return config("uvx", [p.id, ...extra]);
+        if (t === "npm") return config("npx", ["-y", p.id, ...extra]);
         if (t === "oci") {
-          return JSON.stringify({ mcpServers: { [key]: { command: "docker", args: ["run", "-i", "--rm", p.id] } } }, null, 2);
+          // Docker passes on only the variables it is told to
+          const names = Object.keys(env || {}).flatMap((name) => ["-e", name]);
+          return config("docker", ["run", "-i", "--rm", ...names, p.id, ...extra]);
         }
-        if (t === "nuget") {
-          return JSON.stringify({ mcpServers: { [key]: { command: "dnx", args: [p.id, "--yes"] } } }, null, 2);
-        }
+        if (t === "nuget") return config("dnx", [p.id, "--yes", ...(extra.length > 0 ? ["--", ...extra] : [])]);
+        const needs =
+          (extra.length > 0 ? "\\n# Arguments: " + extra.join(" ") : "") +
+          Object.entries(env || {}).map(([name, value]) => "\\n# Environment: " + name + "=" + value).join("");
         if (t === "cargo") {
-          return "# Install with Cargo, then run the installed binary:\\ncargo install " + p.id;
+          return "# Install with Cargo, then run the installed binary:\\ncargo install " + p.id + needs;
         }
         if (t === "mcpb") {
-          return "# Download and open in an MCPB-compatible client:\\n" + p.id;
+          return "# Download and open in an MCPB-compatible client:\\n" + p.id + needs;
         }
-        return "# Package (" + (p.t || "unknown") + "):\\n" + p.id;
+        return "# Package (" + (p.t || "unknown") + "):\\n" + p.id + needs;
       }
       return JSON.stringify({ name: it.n }, null, 2);
     }

@@ -21,7 +21,7 @@ export const DEFAULT_INDEX_BASE_URL = "https://phil65.github.io/mcp-registry-ind
 /** Default staleness window before `load()` revalidates `meta.json` (24 hours). */
 export const DEFAULT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-/** Default per-request fetch timeout (15 seconds). */
+/** Default time without any data after which a request is given up (15 seconds). */
 export const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 
 /** Default backoff window after a failed refresh when serving a cached snapshot (5 minutes). */
@@ -81,16 +81,38 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
 
   const queryEmbeddings = new Map<string, Float32Array>();
 
-  function fetchWithTimeout(url: string, init: RequestInit = {}): Promise<Response> {
-    if (
-      fetchTimeoutMs > 0 &&
-      init.signal === undefined &&
-      typeof AbortSignal !== "undefined" &&
-      typeof AbortSignal.timeout === "function"
-    ) {
-      return fetchImpl(url, { ...init, signal: AbortSignal.timeout(fetchTimeoutMs) });
+  /**
+   * Fetch and read a file; gives up when nothing arrives for `fetchTimeoutMs`. Not a limit for the whole
+   * download: `servers.json` and the vectors are about 30 MB and may take minutes on a slow line.
+   */
+  async function fetchWithTimeout<T>(url: string, init: RequestInit, read: (res: Response) => Promise<T>): Promise<T> {
+    if (!(fetchTimeoutMs > 0)) return read(await fetchImpl(url, init));
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const restart = () => {
+      clearTimeout(timer);
+      timer = setTimeout(
+        () => controller.abort(new DOMException(`No data from ${url} for ${fetchTimeoutMs} ms`, "TimeoutError")),
+        fetchTimeoutMs,
+      );
+    };
+    restart();
+    try {
+      const res = await fetchImpl(url, { ...init, signal: controller.signal });
+      restart();
+      if (!res.ok || !res.body) return await read(res);
+      const body = res.body.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, out) {
+            restart();
+            out.enqueue(chunk);
+          },
+        }),
+      );
+      return await read(new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers }));
+    } finally {
+      clearTimeout(timer);
     }
-    return fetchImpl(url, init);
   }
 
   function resolveVectorModel(availableMeta: IndexMeta): { model: VectorModelName; info: VectorModelInfo } | null {
@@ -191,11 +213,12 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
     resolved: { model: VectorModelName; info: VectorModelInfo },
     entryCount: number,
   ): Promise<Int8Array> {
-    const res = await fetchWithTimeout(`${baseUrl}/${resolved.info.file}`);
-    if (!res.ok) {
-      throw new Error(`Failed to fetch vectors (${resolved.info.file}): ${res.status} ${res.statusText}`);
-    }
-    const bytes = new Uint8Array(await res.arrayBuffer());
+    const bytes = await fetchWithTimeout(`${baseUrl}/${resolved.info.file}`, {}, async (res) => {
+      if (!res.ok) {
+        throw new Error(`Failed to fetch vectors (${resolved.info.file}): ${res.status} ${res.statusText}`);
+      }
+      return new Uint8Array(await res.arrayBuffer());
+    });
     const expected = entryCount * resolved.info.dimensions;
     if (bytes.byteLength !== expected) {
       throw new Error(
@@ -221,7 +244,10 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
     }
 
     try {
-      const metaRes = await fetchWithTimeout(`${baseUrl}/meta.json`, { headers });
+      const { metaRes, nextMetaText } = await fetchWithTimeout(`${baseUrl}/meta.json`, { headers }, async (res) => ({
+        metaRes: res,
+        nextMetaText: res.ok ? await res.text() : "",
+      }));
 
       if (metaRes.status === 304 && index && meta) {
         // Check if caller requested a vector model that wasn't cached yet.
@@ -247,7 +273,6 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
         throw new Error(`Failed to fetch index meta.json: ${metaRes.status} ${metaRes.statusText}`);
       }
 
-      const nextMetaText = await metaRes.text();
       const nextMeta = JSON.parse(nextMetaText) as IndexMeta;
       if (!isSupportedVersion(nextMeta.version)) {
         throw new Error(`Unsupported index meta version: ${String(nextMeta.version)}`);
@@ -281,17 +306,19 @@ export function createRegistryIndex(options: RegistryIndexOptions = {}): Registr
       }
 
       const serversFile = nextMeta.serversFile || "servers.json";
-      const serversPromise = fetchWithTimeout(`${baseUrl}/${serversFile}`, {
-        headers: { Accept: "application/json" },
-      }).then(async (res) => {
-        if (!res.ok) {
-          throw new Error(`Failed to fetch ${serversFile}: ${res.status} ${res.statusText}`);
-        }
-        return res.text();
-      });
+      const serversPromise = fetchWithTimeout(
+        `${baseUrl}/${serversFile}`,
+        { headers: { Accept: "application/json" } },
+        async (res) => {
+          if (!res.ok) {
+            throw new Error(`Failed to fetch ${serversFile}: ${res.status} ${res.statusText}`);
+          }
+          return res.text();
+        },
+      );
 
       const vectorsPromise = resolved
-        ? fetchWithTimeout(`${baseUrl}/${resolved.info.file}`).then(async (res) => {
+        ? fetchWithTimeout(`${baseUrl}/${resolved.info.file}`, {}, async (res) => {
             if (!res.ok) {
               throw new Error(`Failed to fetch ${resolved.info.file}: ${res.status} ${res.statusText}`);
             }

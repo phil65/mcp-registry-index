@@ -23,7 +23,27 @@ const MAX_QUERY_WORDS = 32;
 /** Minimum cosine similarity required for a vector-only hit to enter RRF fusion. */
 const MIN_SEMANTIC_SIMILARITY = 0.1;
 
+/**
+ * Weight of an exact match with the query without words like "mcp" and "server": a vendor (5) stays ahead of a
+ * title that is the full query (3), and that one ahead of a short name (3 + 1).
+ */
+const CORE_WEIGHT = 0.7;
+
 const GENERIC_NAME_WORDS = new Set(["mcp", "server"]);
+
+/** Score of a query word at the start of another word, and inside of one. A whole word counts 1. */
+const WORD_START_SCORE = 0.8;
+const WORD_INSIDE_SCORE = 0.5;
+
+/** Words up to this length are often part of others by chance ("aws" in "laws"), so inside of one they count less. */
+const SHORT_WORD_LENGTH = 4;
+const SHORT_WORD_INSIDE_SCORE = 0.1;
+
+/** Weight of a query word in the description compared to one in the name or title. */
+const DESCRIPTION_WEIGHT = 0.3;
+
+/** Host labels in front of a vendor's domain: `com.figma.mcp` is Figma's. */
+const HOST_LABELS = new Set(["api", "app", "mcp", "server", "www"]);
 
 const QUERY_STOPWORDS = new Set([
   "a",
@@ -49,23 +69,68 @@ function splitWords(text: string): string[] {
     .filter((w) => w.length >= 2);
 }
 
-/** Tokenize a search query, stripping simple trailing plurals, deduplicating, and capping length. */
-function queryWords(query: string): string[] {
-  const raw = splitWords(query).map((w) => (w.length > 4 && w.endsWith("s") ? w.slice(0, -1) : w));
-  const filtered = raw.filter((w) => !QUERY_STOPWORDS.has(w));
-  const source = filtered.length > 0 ? filtered : raw;
-  const unique: string[] = [];
-  const seen = new Set<string>();
-  for (const w of source) {
-    if (seen.has(w)) continue;
-    seen.add(w);
-    unique.push(w);
-    if (unique.length >= MAX_QUERY_WORDS) break;
-  }
-  return unique;
+/** Strip a simple trailing plural. */
+function singular(word: string): string {
+  return word.length > 4 && word.endsWith("s") ? word.slice(0, -1) : word;
 }
 
-function hasStdioPackage(entry: IndexedServerEntry): boolean {
+/** The publisher, for a namespace like `com.figma.mcp` the label of the domain instead of the host. */
+function vendorOf(entry: IndexedServerEntry): string {
+  const labels = entry.namespace.toLowerCase().split(".");
+  const isDomain = labels.length > 2 && !entry.namespace.startsWith("io.github.");
+  return isDomain && HOST_LABELS.has(entry.publisher) ? labels.at(-2)! : entry.publisher;
+}
+
+/** What a query is about: "github" for "github mcp server". The query itself when nothing else is left. */
+function queryCore(term: string): string {
+  const words = term.split(/\s+/);
+  return words.filter((w) => !QUERY_STOPWORDS.has(singular(w))).join(" ") || term;
+}
+
+interface QueryWord {
+  /** As typed, in lower case. */
+  word: string;
+  /** Without a simple plural; for "redis" that is "redi", so only whole words count for it. */
+  stem: string;
+}
+
+/** Tokenize a search query, stripping simple trailing plurals, deduplicating, and capping length. */
+function queryWords(query: string): QueryWord[] {
+  const raw = splitWords(query).map((word) => ({ word, stem: singular(word) }));
+  const filtered = raw.filter(({ stem }) => !QUERY_STOPWORDS.has(stem));
+  const source = filtered.length > 0 ? filtered : raw;
+  const unique = new Map<string, QueryWord>();
+  for (const w of source) {
+    if (!unique.has(w.stem)) unique.set(w.stem, w);
+    if (unique.size >= MAX_QUERY_WORDS) break;
+  }
+  return [...unique.values()];
+}
+
+/** Whether a letter or digit of a-z stands at `at`; scripts without spaces between words have no such borders. */
+function isLatin(text: string, at: number): boolean {
+  const c = text.charCodeAt(at);
+  return (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+}
+
+/** How well `text` contains a query word: 1 for the word itself, less at the start or inside of another, or 0. */
+function matchWord(text: string, { word, stem }: QueryWord): number {
+  const inside = stem.length <= SHORT_WORD_LENGTH ? SHORT_WORD_INSIDE_SCORE : WORD_INSIDE_SCORE;
+  let best = 0;
+  for (let at = text.indexOf(stem); at >= 0; at = text.indexOf(stem, at + 1)) {
+    if (isLatin(text, at - 1)) {
+      best = Math.max(best, inside);
+      continue;
+    }
+    const end = at + stem.length;
+    if (!isLatin(text, end) || (text[end] === "s" && !isLatin(text, end + 1))) return 1;
+    best = Math.max(best, text.startsWith(word, at) ? WORD_START_SCORE : inside);
+  }
+  return best;
+}
+
+/** Whether a package of the server talks over stdio, which is also assumed where the registry says nothing. */
+export function hasStdioPackage(entry: IndexedServerEntry): boolean {
   if (!entry.hasPackages) return false;
   const packages = entry.server?.packages;
   if (!Array.isArray(packages) || packages.length === 0) return true;
@@ -75,9 +140,21 @@ function hasStdioPackage(entry: IndexedServerEntry): boolean {
   });
 }
 
+/** Lead of an entry whose name, namespace, vendor or title is `term`. */
+function exactLead(t: IndexedText, term: string): number {
+  return (
+    (t.name === term ? 10 : 0) +
+    (t.namespace === term ? 5 : 0) +
+    (t.vendor === term ? 5 : 0) +
+    (t.shortName === term || t.title === term ? 3 : 0) +
+    (t.shortName.startsWith(term) ? 1 : 0)
+  );
+}
+
 interface IndexedText {
   name: string;
   namespace: string;
+  vendor: string;
   shortName: string;
   title: string;
   description: string;
@@ -146,6 +223,7 @@ export class ServerSearchIndex {
       return {
         name: entry.name.toLowerCase(),
         namespace: entry.namespace.toLowerCase(),
+        vendor: vendorOf(entry),
         shortName: entry.shortName.toLowerCase(),
         title: (entry.title ?? "").toLowerCase(),
         description: entry.description.toLowerCase(),
@@ -229,27 +307,24 @@ export class ServerSearchIndex {
       ranked = eligible.map((i) => ({ i, score: this._entries[i]!.quality }));
     } else {
       const term = query.toLowerCase();
+      const core = queryCore(term);
       const words = queryWords(query);
       const exactBoost = new Map<number, number>();
       const keyword: { i: number; score: number }[] = [];
 
       for (const i of eligible) {
-        const entry = this._entries[i]!;
         const t = this._text[i]!;
-        const boost =
-          (t.name === term ? 10 : 0) +
-          (t.namespace === term ? 5 : 0) +
-          (entry.publisher === term ? 5 : 0) +
-          (t.shortName === term || t.title === term ? 3 : 0) +
-          (t.shortName.startsWith(term) ? 1 : 0);
+        let boost = exactLead(t, term);
+        if (core !== term) boost = Math.max(boost, CORE_WEIGHT * exactLead(t, core));
 
         let score = boost;
         for (const word of words) {
-          if (t.shortName.includes(word) || t.title.includes(word) || t.nameWords.has(word)) {
-            score += 1;
-          } else if (t.description.includes(word)) {
-            score += 0.3;
+          let match = t.nameWords.has(word.word) || t.nameWords.has(word.stem) ? 1 : matchWord(t.shortName, word);
+          if (match < 1) match = Math.max(match, matchWord(t.title, word));
+          if (match < DESCRIPTION_WEIGHT) {
+            match = Math.max(match, DESCRIPTION_WEIGHT * matchWord(t.description, word));
           }
+          score += match;
         }
         if (score > 0) {
           keyword.push({ i, score });
@@ -303,11 +378,11 @@ export class ServerSearchIndex {
         .sort(
           (a, b) => b.score - a.score || this._entries[b.i]!.updatedAt.localeCompare(this._entries[a.i]!.updatedAt),
         );
+      // The remaining keyword matches follow in keyword order; their scores stay below the last fused one.
+      const lastFused = ranked.at(-1)?.score ?? 0;
       for (let rank = topKeyword; rank < keyword.length; rank++) {
         const { i } = keyword[rank]!;
-        if (!fused.has(i)) {
-          ranked.push({ i, score: 1 / (RRF_K + rank) + this._entries[i]!.quality * QUALITY_WEIGHT });
-        }
+        if (!fused.has(i)) ranked.push({ i, score: (lastFused * CANDIDATES) / (rank + 1) });
       }
     }
 

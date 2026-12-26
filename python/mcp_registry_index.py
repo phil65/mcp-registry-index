@@ -14,7 +14,7 @@ import logging
 import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -31,7 +31,20 @@ QUALITY_WEIGHT = 0.002
 _CANDIDATES = 200
 _MAX_QUERY_WORDS = 32
 _MIN_SEMANTIC_SIM = 0.1
+# Weight of an exact match with the query without words like "mcp" and "server": a vendor (5) stays
+# ahead of a title that is the full query (3), and that one ahead of a short name (3 + 1).
+_CORE_WEIGHT = 0.7
+# Score of a query word at the start of another word, and inside of one. A whole word counts 1.
+_WORD_START_SCORE = 0.8
+_WORD_INSIDE_SCORE = 0.5
+# Words up to this length are often part of others by chance ("aws" in "laws"), so they count less there.
+_SHORT_WORD_LENGTH = 4
+_SHORT_WORD_INSIDE_SCORE = 0.1
+# Weight of a query word in the description compared to one in the name or title.
+_DESCRIPTION_WEIGHT = 0.3
 _GENERIC = frozenset({"mcp", "server"})
+# Host labels in front of a vendor's domain: `com.figma.mcp` is Figma's.
+_HOST_LABELS = frozenset({"api", "app", "mcp", "server", "www"})
 _STOPWORDS = frozenset(
     {"a", "an", "and", "for", "in", "mcp", "me", "my", "of", "on", "server", "the", "to", "with"}
 )
@@ -42,10 +55,70 @@ def _words(text: str) -> list[str]:
     return [w for w in _WORD_RE.findall(text.lower()) if len(w) >= 2]
 
 
-def _query_words(query: str) -> list[str]:
-    raw = [w[:-1] if len(w) > 4 and w.endswith("s") else w for w in _words(query)]
-    source = [w for w in raw if w not in _STOPWORDS] or raw
-    return list(dict.fromkeys(source))[:_MAX_QUERY_WORDS]
+def _singular(word: str) -> str:
+    return word[:-1] if len(word) > 4 and word.endswith("s") else word
+
+
+def _vendor(entry: dict[str, Any]) -> str:
+    """The publisher, for a namespace like `com.figma.mcp` the label of the domain, not the host."""
+    namespace = entry.get("namespace", "")
+    labels = namespace.lower().split(".")
+    is_domain = len(labels) > 2 and not namespace.startswith("io.github.")
+    return labels[-2] if is_domain and entry["publisher"] in _HOST_LABELS else entry["publisher"]
+
+
+def _query_core(term: str) -> str:
+    """What a query is about: "github" for "github mcp server"; the query when nothing else is left."""
+    return " ".join(w for w in term.split() if _singular(w) not in _STOPWORDS) or term
+
+
+def _query_words(query: str) -> list[tuple[str, str]]:
+    """The query words as typed and without a simple plural.
+
+    For "redis" the latter is "redi", so only whole words count for it.
+    """
+    raw = [(w, _singular(w)) for w in _words(query)]
+    source = [pair for pair in raw if pair[1] not in _STOPWORDS] or raw
+    unique: dict[str, tuple[str, str]] = {}
+    for pair in source:
+        unique.setdefault(pair[1], pair)
+    return list(unique.values())[:_MAX_QUERY_WORDS]
+
+
+def _is_latin(text: str, at: int) -> bool:
+    """Whether a letter or digit of a-z is at `at`; scripts without spaces have no such borders."""
+    return 0 <= at < len(text) and ("a" <= text[at] <= "z" or "0" <= text[at] <= "9")
+
+
+def _match_word(text: str, word: str, stem: str) -> float:
+    """How well `text` contains a word: 1 for the word itself, less at the start or inside of another."""
+    at = text.find(stem)
+    if at < 0:
+        return 0.0
+    short = len(stem) <= _SHORT_WORD_LENGTH
+    inside = _SHORT_WORD_INSIDE_SCORE if short else _WORD_INSIDE_SCORE
+    best = 0.0
+    while at >= 0:
+        if _is_latin(text, at - 1):
+            best = max(best, inside)
+        else:
+            end = at + len(stem)
+            if not _is_latin(text, end) or (text[end] == "s" and not _is_latin(text, end + 1)):
+                return 1.0
+            best = max(best, _WORD_START_SCORE if text.startswith(word, at) else inside)
+        at = text.find(stem, at + 1)
+    return best
+
+
+def _word_score(t: _Text, word: str, stem: str) -> float:
+    match = (
+        1.0 if word in t.name_words or stem in t.name_words else _match_word(t.short, word, stem)
+    )
+    if match < 1.0:
+        match = max(match, _match_word(t.title, word, stem))
+    if match < _DESCRIPTION_WEIGHT:
+        match = max(match, _DESCRIPTION_WEIGHT * _match_word(t.description, word, stem))
+    return match
 
 
 def _has_stdio_package(entry: dict[str, Any]) -> bool:
@@ -62,6 +135,29 @@ def _has_stdio_package(entry: dict[str, Any]) -> bool:
         if not isinstance(ttype, str) or not ttype.strip() or ttype.strip().lower() == "stdio":
             return True
     return False
+
+
+class _Text(NamedTuple):
+    """The searched text of an entry, in lower case."""
+
+    name: str
+    namespace: str
+    vendor: str
+    short: str
+    title: str
+    description: str
+    name_words: set[str]
+
+
+def _exact_lead(t: _Text, term: str) -> float:
+    """Lead of an entry whose name, namespace, vendor or title is `term`."""
+    return (
+        (10.0 if t.name == term else 0.0)
+        + (5.0 if t.namespace == term else 0.0)
+        + (5.0 if t.vendor == term else 0.0)
+        + (3.0 if t.short == term or t.title == term else 0.0)
+        + (1.0 if t.short.startswith(term) else 0.0)
+    )
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -87,43 +183,32 @@ class RegistryIndex:
         self.use_vectors = use_vectors
         self._embedder = embedder
         self._embedder_failed = False
+        self._encode_warned = False
         self.timeout = timeout
         self.entries: list[dict[str, Any]] = []
         self._vectors: np.ndarray | None = None
         self._by_name: dict[str, dict[str, Any]] = {}
-        self._text: list[tuple[str, str, str, set[str]]] = []
+        self._text: list[_Text] = []
 
-    def _has_complete_cache(self, meta_path: Path, servers_path: Path, vec_path: Path) -> bool:
-        if not (meta_path.exists() and servers_path.exists()):
-            return False
+    def _read_cache(
+        self, meta_path: Path, servers_path: Path, vec_path: Path
+    ) -> tuple[dict[str, Any], dict[str, Any], bool] | None:
+        """The cached snapshot and whether all of it is there; `None` when it can't be read."""
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             servers = json.loads(servers_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return False
+            return None
         entries = servers.get("entries") if isinstance(servers, dict) else None
         if not isinstance(meta, dict) or not isinstance(entries, list):
-            return False
-        meta_built = meta.get("builtAt")
-        servers_built = servers.get("builtAt")
-        if (
-            isinstance(meta_built, str)
-            and isinstance(servers_built, str)
-            and meta_built != servers_built
-        ):
-            return False
-        if self.use_vectors:
-            vinfo = meta.get("vectors", {}).get("potion-256")
-            if isinstance(vinfo, dict):
-                dims = int(vinfo.get("dimensions", 0))
-                if dims <= 0 or not vec_path.exists():
-                    return False
-                try:
-                    if vec_path.stat().st_size != len(entries) * dims:
-                        return False
-                except OSError:
-                    return False
-        return True
+            return None
+        built = meta.get("builtAt"), servers.get("builtAt")
+        complete = not (all(isinstance(b, str) for b in built) and built[0] != built[1])
+        vinfo = meta.get("vectors", {}).get("potion-256") if self.use_vectors else None
+        if isinstance(vinfo, dict):
+            size = vec_path.stat().st_size if vec_path.exists() else -1
+            complete = complete and size == len(entries) * int(vinfo.get("dimensions", 0))
+        return meta, servers, complete
 
     def refresh(self) -> None:
         """Fetch latest snapshot with If-None-Match ETag validation; falls back to cache offline."""
@@ -131,9 +216,11 @@ class RegistryIndex:
         servers_path = self.cache_dir / "servers.json"
         vec_path = self.cache_dir / "vectors-potion-256.i8.bin"
 
-        cache_ready = meta_path.exists() and servers_path.exists()
+        # Parsed once: servers.json is about 65 MB.
+        cached = self._read_cache(meta_path, servers_path, vec_path)
+        cache_ready = cached is not None
         headers = {"Accept": "application/json"}
-        if etag_path.exists() and self._has_complete_cache(meta_path, servers_path, vec_path):
+        if etag_path.exists() and cached and cached[2]:
             headers["If-None-Match"] = etag_path.read_text(encoding="utf-8").strip()
 
         try:
@@ -142,6 +229,7 @@ class RegistryIndex:
                 meta_bytes = resp.read()
                 meta = json.loads(meta_bytes)
                 etag = resp.headers.get("ETag")
+            cached = None  # not two snapshots in memory at once; read again if the download fails
 
             servers_file = meta.get("serversFile", "servers.json")
             with urlopen(f"{self.base_url}/{servers_file}", timeout=self.timeout) as sresp:
@@ -187,18 +275,18 @@ class RegistryIndex:
             _atomic_write(meta_path, meta_bytes)
             if etag and vectors_complete:
                 _atomic_write(etag_path, etag.encode("utf-8"))
-        except HTTPError as exc:
-            if exc.code != 304 and not cache_ready:
-                raise
-        except (URLError, http.client.HTTPException, OSError, ValueError):
+        except (HTTPError, URLError, http.client.HTTPException, OSError, ValueError):
             if not cache_ready:
                 raise
+            cached = cached or self._read_cache(meta_path, servers_path, vec_path)
+            if cached is None:
+                raise
+            meta, servers_payload, vectors_complete = cached
 
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        self.entries = json.loads(servers_path.read_text(encoding="utf-8")).get("entries", [])
+        self.entries = servers_payload["entries"]
         self._vectors = None
         vinfo = meta.get("vectors", {}).get("potion-256") if self.use_vectors else None
-        if vinfo and vec_path.exists():
+        if vinfo and vectors_complete and vec_path.exists():
             dims = int(vinfo["dimensions"])
             raw = np.frombuffer(vec_path.read_bytes(), dtype=np.int8)
             if raw.size == len(self.entries) * dims:
@@ -212,11 +300,14 @@ class RegistryIndex:
         limit = max(1.0, NAMESPACE_WORD_MAX_SHARE * len(self.entries))
         common = {w for w, c in counts.items() if c > limit}
         self._text = [
-            (
-                e["shortName"].lower(),
-                (e.get("title") or "").lower(),
-                e.get("description", "").lower(),
-                (set(_words(e["shortName"])) - _GENERIC) | (ns - common),
+            _Text(
+                name=e["name"].lower(),
+                namespace=e.get("namespace", "").lower(),
+                vendor=_vendor(e),
+                short=e["shortName"].lower(),
+                title=(e.get("title") or "").lower(),
+                description=e.get("description", "").lower(),
+                name_words=(set(_words(e["shortName"])) - _GENERIC) | (ns - common),
             )
             for e, ns in zip(self.entries, ns_sets, strict=True)
         ]
@@ -243,7 +334,9 @@ class RegistryIndex:
         try:
             vec = np.asarray(self._embedder.encode([query])[0], dtype=np.float32)
         except Exception as exc:
-            _log.warning("Failed to encode query; falling back to keyword search: %s", exc)
+            if not self._encode_warned:
+                self._encode_warned = True
+                _log.warning("Failed to encode query; falling back to keyword search: %s", exc)
             return None
         norm = float(np.linalg.norm(vec))
         return vec / norm if norm > 0 else None
@@ -286,22 +379,17 @@ class RegistryIndex:
             return [self.entries[i] for i in eligible[offset : offset + limit]]
 
         term, words = q.lower(), _query_words(q)
+        core = _query_core(term)
         exact: dict[int, float] = {}
         keyword: list[tuple[float, int]] = []
         for i in eligible:
-            e = self.entries[i]
-            short, title, desc, nwords = self._text[i]
-            boost = (
-                (10.0 if e["name"].lower() == term else 0.0)
-                + (5.0 if e.get("namespace", "").lower() == term else 0.0)
-                + (5.0 if e["publisher"] == term else 0.0)
-                + (3.0 if short == term or title == term else 0.0)
-                + (1.0 if short.startswith(term) else 0.0)
-            )
-            score = boost + sum(
-                1.0 if (w in short or w in title or w in nwords) else (0.3 if w in desc else 0.0)
-                for w in words
-            )
+            t = self._text[i]
+            boost = _exact_lead(t, term)
+            if core != term:
+                boost = max(boost, _CORE_WEIGHT * _exact_lead(t, core))
+            score = boost
+            for word, stem in words:
+                score += _word_score(t, word, stem)
             if score > 0:
                 keyword.append((score, i))
                 if boost > 0:

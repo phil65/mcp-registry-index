@@ -159,6 +159,27 @@ def test_issue_5_missing_vectors_are_fetched_on_subsequent_refresh(tmp_path: Pat
         srv.close()
 
 
+def test_unchanged_snapshot_is_parsed_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    srv = _MockRegistryServer()
+    try:
+        RegistryIndex(base_url=srv.base_url, cache_dir=tmp_path).refresh()
+        parsed: list[int] = []
+        loads = json.loads
+
+        def counting(text: str | bytes) -> Any:
+            parsed.append(1)
+            return loads(text)
+
+        monkeypatch.setattr("mcp_registry_index.json.loads", counting)
+        ix = RegistryIndex(base_url=srv.base_url, cache_dir=tmp_path)
+        ix.refresh()
+        assert [e["name"] for e in ix.entries] == ["a.b/old"]
+        assert ix._vectors is not None
+        assert len(parsed) == 2  # meta.json and servers.json
+    finally:
+        srv.close()
+
+
 def test_issue_13_embedding_model_failure_falls_back_to_keyword_once(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -199,7 +220,7 @@ def test_issue_13_embedding_model_failure_falls_back_to_keyword_once(
     assert any("Failed to load embedding model" in r.message for r in caplog.records)
 
 
-def test_issue_13_encode_error_falls_back_to_keyword() -> None:
+def test_issue_13_encode_error_falls_back_to_keyword(caplog: pytest.LogCaptureFixture) -> None:
     class BrokenEmbedder:
         def encode(self, texts: list[str]) -> Any:
             raise RuntimeError("encoder exploded")
@@ -219,3 +240,63 @@ def test_issue_13_encode_error_falls_back_to_keyword() -> None:
     ix._vectors = np.zeros((1, 256), dtype=np.int8)
 
     assert [e["name"] for e in ix.search("mail")] == ["a.b/mail"]
+    assert [e["name"] for e in ix.search("mail")] == ["a.b/mail"]
+    assert sum("Failed to encode query" in r.message for r in caplog.records) == 1
+
+
+def _index(*entries: tuple[str, str, str, float]) -> RegistryIndex:
+    """An index of (name, title, description, quality) without a download."""
+    client = RegistryIndex(use_vectors=False)
+    client.entries = [
+        {
+            "name": name,
+            "title": title,
+            "description": description,
+            "namespace": name.split("/")[0],
+            "publisher": name.split("/")[0].split(".")[-1].lower(),
+            "shortName": name.split("/")[1],
+            "quality": quality,
+            "updatedAt": "2026-06-01T00:00:00.000Z",
+        }
+        for name, title, description, quality in entries
+    ]
+    client._build_lookup()
+    return client
+
+
+def test_vendor_leads_for_queries_with_generic_words() -> None:
+    client = _index(
+        *((f"io.github.{u}/github-mcp-server", "GitHub MCP Server", "", 3.5) for u in "abc"),
+        ("io.github.github/github-mcp-server", "", "", 1.0),
+        *((f"com.{u}/figma", "Figma", "", 3.5) for u in "abc"),
+        ("com.figma.mcp/mcp", "", "", 1.0),
+    )
+    for query in ("github", "GitHub MCP", "github mcp server", "mcp servers for github"):
+        assert client.search(query)[0]["name"] == "io.github.github/github-mcp-server"
+    for query in ("figma", "figma mcp"):
+        assert client.search(query)[0]["name"] == "com.figma.mcp/mcp"
+    exact = "io.github.a/github-mcp-server"
+    assert client.search(exact)[0]["name"] == exact
+
+
+def test_words_count_more_than_letters_inside_other_words() -> None:
+    client = _index(
+        ("com.a/homeschool-laws", "Homeschool Laws", "", 1.0),
+        ("com.b/groups", "User groups and redirect credits", "", 1.0),
+        ("com.c/functions", "", "Deploy to AWS Lambda", 1.0),
+        ("com.d/parcels", "", "Track parcels of UPS and others", 1.0),
+        ("com.e/cache", "", "Keys in Redis", 1.0),
+        ("com.databricks/mcp", "", "", 1.0),
+        ("com.f/w", "查询天气预报", "", 1.0),
+        ("com.g/w", "", "天气", 1.0),
+        ("com.h/myfigmamcp", "", "", 1.0),
+    )
+    expected = {
+        "aws lambda": ["com.c/functions", "com.a/homeschool-laws"],
+        "ups": ["com.d/parcels", "com.b/groups"],
+        "redis": ["com.e/cache", "com.b/groups"],
+        "databricks sql": ["com.databricks/mcp"],
+        "天气": ["com.f/w", "com.g/w"],
+        "figma": ["com.h/myfigmamcp"],
+    }
+    assert {query: [e["name"] for e in client.search(query)] for query in expected} == expected

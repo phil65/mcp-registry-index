@@ -14,7 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
 
-from mcp_registry_index import RegistryIndex
+from mcp_registry_index import RegistryIndex, _atomic_write
 
 
 class _MockRegistryServer:
@@ -300,3 +300,117 @@ def test_words_count_more_than_letters_inside_other_words() -> None:
         "figma": ["com.h/myfigmamcp"],
     }
     assert {query: [e["name"] for e in client.search(query)] for query in expected} == expected
+
+
+def test_issue_22_atomic_write_thread_safe(tmp_path: Path) -> None:
+    target = tmp_path / "servers.json"
+    errors: list[Exception] = []
+    valid_payloads = {f"data-{i}-{j}".encode() * 100 for i in range(4) for j in range(50)}
+
+    def worker(i: int) -> None:
+        for j in range(50):
+            try:
+                _atomic_write(target, f"data-{i}-{j}".encode() * 100)
+            except Exception as exc:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert target.read_bytes() in valid_payloads
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_issue_22_atomic_write_cleans_up_temp_file_on_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Failure during replace (e.g. target is a directory)
+    dir_target = tmp_path / "existing_dir"
+    dir_target.mkdir()
+    with pytest.raises(OSError):
+        _atomic_write(dir_target, b"payload")
+    assert list(tmp_path.iterdir()) == [dir_target]
+
+    # Failure during write
+    file_target = tmp_path / "servers.json"
+
+    class FailingFile:
+        def __init__(self, path: Path) -> None:
+            self.name = str(path)
+
+        def __enter__(self) -> FailingFile:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def write(self, data: bytes) -> int:
+            raise OSError("disk full")
+
+    def fake_named_temp(**kwargs: Any) -> FailingFile:
+        tmp = Path(kwargs["dir"]) / f"{kwargs['prefix']}fail{kwargs['suffix']}"
+        tmp.write_bytes(b"")
+        return FailingFile(tmp)
+
+    monkeypatch.setattr("mcp_registry_index.tempfile.NamedTemporaryFile", fake_named_temp)
+    with pytest.raises(OSError, match="disk full"):
+        _atomic_write(file_target, b"payload")
+    assert not file_target.exists()
+    assert list(tmp_path.iterdir()) == [dir_target]
+
+
+def test_issue_23_get_by_name_lazy_loads_index(tmp_path: Path) -> None:
+    srv = _MockRegistryServer()
+    try:
+        ix = RegistryIndex(base_url=srv.base_url, cache_dir=tmp_path)
+        entry = ix.get_by_name("a.b/old")
+        assert entry is not None
+        assert entry["name"] == "a.b/old"
+        assert "meta.json" in srv.log
+
+        # Subsequent lookups do not re-fetch once loaded
+        srv.log.clear()
+        assert ix.get_by_name("a.b/missing") is None
+        assert srv.log == []
+    finally:
+        srv.close()
+
+    # Fresh instance offline still lazy-loads from disk cache
+    offline = RegistryIndex(base_url="http://127.0.0.1:1", cache_dir=tmp_path, timeout=0.5)
+    cached = offline.get_by_name("a.b/old")
+    assert cached is not None
+    assert cached["name"] == "a.b/old"
+
+
+def test_issue_23_mismatched_embedder_dimensions_falls_back_to_keyword(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class WrongDimEmbedder:
+        def encode(self, texts: list[str]) -> np.ndarray:
+            return np.ones((len(texts), 128), dtype=np.float32)
+
+    ix = RegistryIndex(embedder=WrongDimEmbedder())
+    ix.entries = [
+        {
+            "name": "a.b/mail",
+            "shortName": "mail",
+            "namespace": "a.b",
+            "publisher": "b",
+            "quality": 0.0,
+            "updatedAt": "",
+        }
+    ]
+    ix._build_lookup()
+    ix._vectors = np.zeros((1, 256), dtype=np.int8)
+
+    with caplog.at_level(logging.WARNING):
+        res1 = ix.search("mail")
+        res2 = ix.search("mail")
+
+    assert [e["name"] for e in res1] == ["a.b/mail"]
+    assert [e["name"] for e in res2] == ["a.b/mail"]
+    assert sum("does not match index dimensions" in r.message for r in caplog.records) == 1

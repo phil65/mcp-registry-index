@@ -397,3 +397,150 @@ describe("search of the browser page", () => {
     expect(search("", "stdio")).toEqual(["io.github.y/погода"]);
   });
 });
+
+describe("issue #21: browser page validates http/https scheme for websiteUrl and repository.url", () => {
+  /** Runs the rendered page's `openModal` with a minimal fake DOM and returns created anchor hrefs. */
+  function openModalAnchors(html: string, item: Record<string, unknown>): { href: string; text: string }[] {
+    const anchors: { href: string; text: string }[] = [];
+    const from = html.indexOf("function openModal");
+    const to = html.indexOf('modalBackdrop.addEventListener("click"');
+    const makeEl = (tag: string) => {
+      const el = {
+        tag,
+        className: "",
+        href: "",
+        target: "",
+        rel: "",
+        textContent: "",
+        style: { cssText: "" },
+        childNodes: [] as unknown[],
+        append(...nodes: unknown[]) {
+          this.childNodes.push(...nodes);
+        },
+        appendChild(node: unknown) {
+          this.childNodes.push(node);
+          return node;
+        },
+        addEventListener() {},
+      };
+      return el;
+    };
+    const modalContent = makeEl("div");
+    const fakeDoc = {
+      createElement(tag: string) {
+        const el = makeEl(tag);
+        if (tag === "a") {
+          anchors.push({
+            get href() {
+              return el.href;
+            },
+            get text() {
+              return el.textContent;
+            },
+          });
+        }
+        return el;
+      },
+    };
+    const run = new Function(
+      "document",
+      "modalContent",
+      "modalBackdrop",
+      "makeIcon",
+      "buildConfigSnippet",
+      "it",
+      `${html.slice(from, to)}\nopenModal(it);`,
+    ) as (...args: unknown[]) => void;
+    run(
+      fakeDoc,
+      modalContent,
+      { classList: { add() {}, remove() {} } },
+      () => makeEl("div"),
+      () => "{}",
+      item,
+    );
+    return anchors;
+  }
+
+  test("strips non-http(s) websiteUrl and repository.url in browser.json, top.json, and openModal", async () => {
+    const outDir = await mkdtemp(path.join(tmpdir(), "mcp-reg-url-scheme-"));
+    try {
+      const servers: RegistryServerEntry[] = [
+        makeRaw("com.example/safe", {
+          websiteUrl: "https://example.com/docs",
+          repository: { url: "http://git.example.com/org/repo" },
+          remotes: [{ type: "streamable-http", url: "https://mcp.example.com/mcp" }],
+        }),
+        makeRaw("com.example/xss-js", {
+          websiteUrl: "javascript:alert(1)",
+          repository: { url: "JAVASCRIPT:alert(2)" },
+          remotes: [{ type: "streamable-http", url: "https://mcp.example.com/mcp" }],
+        }),
+        makeRaw("com.example/xss-data", {
+          websiteUrl: "data:text/html,<script>alert(1)</script>",
+          repository: { url: "vbscript:msgbox(1)" },
+          remotes: [{ type: "streamable-http", url: "https://mcp.example.com/mcp" }],
+        }),
+        makeRaw("com.example/invalid", {
+          websiteUrl: "/relative/path",
+          repository: { url: "file:///etc/passwd" },
+          remotes: [{ type: "streamable-http", url: "https://mcp.example.com/mcp" }],
+        }),
+      ];
+
+      await buildIndex({
+        outDir,
+        log: () => {},
+        fetchImpl: async () => Response.json({ servers, metadata: {} }),
+      });
+
+      const html = await readFile(path.join(outDir, "index.html"), "utf8");
+      const browserItems = JSON.parse(await readFile(path.join(outDir, "browser.json"), "utf8")) as Record<
+        string,
+        unknown
+      >[];
+      const topItems = JSON.parse(await readFile(path.join(outDir, "top.json"), "utf8")) as Record<string, unknown>[];
+
+      for (const list of [browserItems, topItems]) {
+        const byName = new Map(list.map((it) => [String(it["n"]), it]));
+        expect(byName.get("com.example/safe")?.["web"]).toBe("https://example.com/docs");
+        expect(byName.get("com.example/safe")?.["repo"]).toBe("http://git.example.com/org/repo");
+
+        for (const bad of ["com.example/xss-js", "com.example/xss-data", "com.example/invalid"]) {
+          expect(byName.get(bad)?.["web"]).toBeUndefined();
+          expect(byName.get(bad)?.["repo"]).toBeUndefined();
+        }
+      }
+
+      // Defensive check directly in openModal even if untrusted URLs reach the browser JSON
+      expect(
+        openModalAnchors(html, {
+          n: "com.example/untrusted",
+          s: "untrusted",
+          d: "",
+          q: 0,
+          u: "2026-06-01",
+          web: "javascript:alert(1)",
+          repo: "data:text/html,<script>alert(1)</script>",
+        }),
+      ).toEqual([]);
+
+      expect(
+        openModalAnchors(html, {
+          n: "com.example/trusted",
+          s: "trusted",
+          d: "",
+          q: 0,
+          u: "2026-06-01",
+          web: "https://example.com/docs",
+          repo: "http://git.example.com/org/repo",
+        }),
+      ).toEqual([
+        { href: "https://example.com/docs", text: "Website ↗" },
+        { href: "http://git.example.com/org/repo", text: "Repository ↗" },
+      ]);
+    } finally {
+      await rm(outDir, { recursive: true, force: true });
+    }
+  });
+});

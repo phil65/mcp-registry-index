@@ -11,9 +11,9 @@ from collections import Counter
 import http.client
 import json
 import logging
-import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any, NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -162,9 +162,21 @@ def _exact_lead(t: _Text, term: str) -> float:
 
 def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    tmp: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp = Path(f.name)
+            f.write(data)
+        tmp.replace(path)
+    except BaseException:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 class RegistryIndex:
@@ -338,10 +350,22 @@ class RegistryIndex:
                 self._encode_warned = True
                 _log.warning("Failed to encode query; falling back to keyword search: %s", exc)
             return None
+        if vec.shape != (self._vectors.shape[1],):
+            if not self._encode_warned:
+                self._encode_warned = True
+                _log.warning(
+                    "Query embedding shape %s does not match index dimensions (%d,); "
+                    "falling back to keyword search",
+                    vec.shape,
+                    self._vectors.shape[1],
+                )
+            return None
         norm = float(np.linalg.norm(vec))
         return vec / norm if norm > 0 else None
 
     def get_by_name(self, name: str) -> dict[str, Any] | None:
+        if not self.entries:
+            self.refresh()
         return self._by_name.get(name)
 
     def search(

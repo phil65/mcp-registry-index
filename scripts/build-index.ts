@@ -445,6 +445,16 @@ function neededArgs(pkg: RegistryPackage): string[] | undefined {
   return args.length > 0 ? args : undefined;
 }
 
+function safeHttpUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function toBrowserItem(entry: IndexedServerEntry): BrowserServerItem {
   const remotes = getConnectableRemotes(entry.server);
   const pkgs = (entry.server.packages ?? [])
@@ -476,8 +486,10 @@ function toBrowserItem(entry: IndexedServerEntry): BrowserServerItem {
   if (pkgs.length > 0) item.k = pkgs;
   if (isOwnHosted(entry.server, entry.namespace)) item.v = 1;
   if (icon) item.i = icon;
-  if (entry.server.repository?.url) item.repo = entry.server.repository.url;
-  if (entry.server.websiteUrl) item.web = entry.server.websiteUrl;
+  const repoUrl = safeHttpUrl(entry.server.repository?.url);
+  if (repoUrl) item.repo = repoUrl;
+  const webUrl = safeHttpUrl(entry.server.websiteUrl);
+  if (webUrl) item.web = webUrl;
   return item;
 }
 
@@ -1043,21 +1055,33 @@ const { servers } = await registry.search("linear issues", { remoteOnly: true })
       const desc = document.createElement("div");
       desc.textContent = it.d || "No description provided.";
 
+      function safeHttpUrl(raw) {
+        if (typeof raw !== "string") return null;
+        try {
+          const u = new URL(raw);
+          return u.protocol === "https:" || u.protocol === "http:" ? u.href : null;
+        } catch {
+          return null;
+        }
+      }
+
       const links = document.createElement("div");
       links.className = "filter-group";
-      if (it.web) {
+      const webUrl = safeHttpUrl(it.web);
+      if (webUrl) {
         const a = document.createElement("a");
         a.className = "btn";
-        a.href = it.web;
+        a.href = webUrl;
         a.target = "_blank";
         a.rel = "noreferrer";
         a.textContent = "Website ↗";
         links.appendChild(a);
       }
-      if (it.repo) {
+      const repoUrl = safeHttpUrl(it.repo);
+      if (repoUrl) {
         const a = document.createElement("a");
         a.className = "btn";
-        a.href = it.repo;
+        a.href = repoUrl;
         a.target = "_blank";
         a.rel = "noreferrer";
         a.textContent = "Repository ↗";
